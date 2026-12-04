@@ -63,6 +63,16 @@ describe('serviceCertificate', () => {
         it('is null for an unidentified service', () => {
             expect(serviceCertificateKey(DrmKeySystem.WIDEVINE, {})).toBeNull()
         })
+
+        it('is null when sharing is opted out', () => {
+            expect(
+                serviceCertificateKey(DrmKeySystem.WIDEVINE, {
+                    url: 'https://a.example',
+                    serviceCertificateKey: 'dmls',
+                    shareServiceCertificate: false,
+                })
+            ).toBeNull()
+        })
     })
 
     describe('cache', () => {
