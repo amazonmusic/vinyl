@@ -18,6 +18,7 @@ import {
     type LicenseProvider,
     type LicenseServerOptions,
     clearServiceCertificateCache,
+    getCachedServiceCertificate,
     type MediaFormatMetadata,
     ReportableMediaError,
 } from '@amazon/vinyl'
@@ -1989,6 +1990,18 @@ describe('DrmControllerImpl', () => {
 
             expect(getSession(1).update).toHaveBeenCalledOnceWith(certificateA)
             expect(certificateRequests()).toBe(2)
+        })
+
+        it('sends every request to the service when sharing is opted out', async () => {
+            licenseServer = { url: urlA, shareServiceCertificate: false }
+            await startSession(0)
+            await startSession(1)
+
+            expect(getSession(1).update).toHaveBeenCalledOnceWith(certificateA)
+            expect(certificateRequests()).toBe(2)
+            expect(
+                getCachedServiceCertificate(`${DrmKeySystem.WIDEVINE} ${urlA}`)
+            ).toBeNull()
         })
 
         it('treats it as key setup, not a license exchange', async () => {

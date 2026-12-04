@@ -32,13 +32,15 @@ export function isWidevineServiceCertificateRequest(
 /**
  * Identifies the license service whose service certificate applies to a
  * session: {@link LicenseServerOptions.serviceCertificateKey}, else the license
- * server URL. Null when neither is known, in which case the certificate isn't
- * shared.
+ * server URL. Null when neither is known, or when
+ * {@link LicenseServerOptions.shareServiceCertificate} is false, in which case
+ * the certificate isn't shared.
  */
 export function serviceCertificateKey(
     keySystem: DrmKeySystem,
     options: LicenseServerOptions
 ): string | null {
+    if (options.shareServiceCertificate === false) return null
     const id = options.serviceCertificateKey ?? options.url?.toString()
     return id ? `${keySystem} ${id}` : null
 }

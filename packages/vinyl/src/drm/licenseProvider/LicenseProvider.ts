@@ -7,6 +7,7 @@ import { type Maybe, type ReadonlyAbort } from '@amazon/vinyl-util'
 import type { DrmKeySystem } from '../DrmKeySystem'
 import {
     any,
+    boolean,
     instanceOf,
     object,
     type ObjectSchema,
@@ -56,6 +57,13 @@ export interface LicenseServerOptions {
      * Without either, each session's request goes to the service.
      */
     readonly serviceCertificateKey?: Maybe<string>
+
+    /**
+     * Whether the Widevine service certificate the license service returns is
+     * cached and shared (see {@link serviceCertificateKey}). Defaults to true;
+     * when false, each session's certificate request goes to the service.
+     */
+    readonly shareServiceCertificate?: Maybe<boolean>
 }
 
 /**
@@ -71,4 +79,5 @@ export const licenseServerOptionsValidator: ObjectSchema<LicenseServerOptions> =
         init: object({}).cast<RequestInit>().maybe().optional(),
         serverCertificate: any().optional(),
         serviceCertificateKey: string().maybe().optional(),
+        shareServiceCertificate: boolean().maybe().optional(),
     })

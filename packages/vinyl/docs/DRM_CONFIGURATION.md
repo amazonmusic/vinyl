@@ -223,6 +223,13 @@ service may rotate its certificate. A license request that fails after using a
 shared certificate drops it, so the next session asks the service again.
 `clearServiceCertificateCache()` drops them all.
 
+To opt out, set `shareServiceCertificate: false` on the license server; each
+session's certificate request then goes to the service:
+
+```ts
+licenseServer: { url: licenseUrl, shareServiceCertificate: false }
+```
+
 ## Content Protection Selection
 
 When a manifest is parsed, representations are filtered out if they do not
