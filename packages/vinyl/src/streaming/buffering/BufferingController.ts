@@ -13,6 +13,7 @@ import {
     type Disposable,
     type Disposer,
     EventHostImpl,
+    getFragmentRandomAccessTimes,
     getFragmentTimeRange,
     getLogLevel,
     getMp4InitTiming,
@@ -43,7 +44,10 @@ import {
     denylistContainerFromMimeType,
 } from './codecDenylist'
 import type { AppendMode } from './AppendMode'
-import { getMpegTsTimeRange } from '@amazon/vinyl-transmux'
+import {
+    getMpegTsRandomAccessTimes,
+    getMpegTsTimeRange,
+} from '@amazon/vinyl-transmux'
 import { mimeTypeEssence } from '../../util/media/containerOverrides'
 
 /**
@@ -264,6 +268,22 @@ export function getSourceBufferQuota(contentType: ContentType): number | null {
     return sourceBufferQuotas.get(contentType) ?? null
 }
 
+/**
+ * Returns where media before a segment's random access points can be removed
+ * without affecting playback from them, in the media time of its timestamps:
+ * the earliest presentation time of each group of frames decoded from one.
+ * Null if they can't be read.
+ */
+function getRandomAccessTimes(
+    segment: SegmentReference<ArrayBuffer>
+): readonly number[] | null {
+    if (mimeTypeEssence(segment.quality.mimeType) === 'video/mp2t') {
+        return getMpegTsRandomAccessTimes(segment.data)
+    }
+    const timing = getInitTiming(segment.initData)
+    return timing && getFragmentRandomAccessTimes(segment.data, timing)
+}
+
 export interface BufferingControllerImplDeps {
     readonly mediaSourceController: MediaSourceController
     readonly segmentController: ReadonlySegmentController
@@ -289,7 +309,50 @@ export interface BufferingControllerImplOptions {
      * Default: 'segments'
      */
     readonly appendMode: AppendMode
+
+    /**
+     * Seconds of media to keep buffered behind the playhead. Media before it
+     * is removed as buffering continues, freeing the browser's buffer quota.
+     * The removal ends {@link BACK_BUFFER_MARGIN} before a random access point
+     * (a keyframe) at least that margin before then, and before every frame
+     * decoded from it, so nothing playback from it needs is removed: at least
+     * this much stays buffered, more by up to the keyframe interval. Media
+     * whose random access points can't be read (e.g. WebM, or video other than
+     * H.264 and H.265 in MPEG-TS) isn't removed.
+     * Default: Infinity (the browser evicts media once its quota is reached)
+     */
+    readonly backBuffer: number
 }
+
+/**
+ * How far before a random access point a back buffer removal ends, and how
+ * far before the back buffer that point is, in seconds: slack for where the
+ * browser places media differing from its computed time (e.g. muxed tracks
+ * ending apart, or 'sequence' mode). A browser removes the frames decoded from
+ * removed ones up to the next random access point, so a removal ending late
+ * would remove the start of the group of frames it ends in, and one recorded
+ * early continues to the next.
+ */
+export const BACK_BUFFER_MARGIN = 0.2
+
+/**
+ * How far after the playhead the buffer may start and still count as buffered
+ * from it, in seconds: e.g. the first frames presented a little after the
+ * timeline start. Otherwise the buffered time is 0 there, and the whole stream
+ * is appended before playback starts.
+ */
+const BUFFERED_TIME_TOLERANCE = 0.1
+
+/**
+ * The shortest buffered range, in seconds, the buffer clear check considers.
+ */
+const MIN_BUFFERED_RANGE = 0.001
+
+/**
+ * The least media, in seconds, a back buffer removal removes: smaller removals
+ * are left for a later one.
+ */
+const MIN_BACK_BUFFER_REMOVAL = 1
 
 const defaultBufferingControllerOptions = {
     minBuffer: 4.0,
@@ -298,6 +361,7 @@ const defaultBufferingControllerOptions = {
         video: 157286400, // 150 * 1024 * 1024
     },
     appendMode: 'segments',
+    backBuffer: Number.POSITIVE_INFINITY,
 } as const satisfies BufferingControllerImplOptions
 
 /**
@@ -358,6 +422,13 @@ export class BufferingControllerImpl
      * appended.
      */
     private anchorShift: number | null = 0
+
+    /**
+     * Where the buffered media can be removed up to without affecting
+     * playback from there (see {@link getRandomAccessTimes}), in presentation
+     * time, ascending. Recorded only with a finite back buffer.
+     */
+    private randomAccessTimes: number[] = []
 
     /**
      * The currently buffering quality.
@@ -550,6 +621,7 @@ export class BufferingControllerImpl
     protected async appendNext(): Promise<void> {
         logVerbose(this, 'appendNext')
         const sourceBufferController = this.sourceBufferController!
+        await this.removeBackBuffer()
         const time = this.playbackController.currentTime
 
         const tail = this.tail
@@ -687,6 +759,9 @@ export class BufferingControllerImpl
             if (firstAppend) {
                 this.buffered.push(bufferedSegment)
             }
+        }
+        if (this.appendOffset === byteLength) {
+            this.recordRandomAccessTimes(this.tail!)
         }
         if (!tail) {
             if (firstAppend) {
@@ -861,6 +936,78 @@ export class BufferingControllerImpl
             current = next
         }
         return current
+    }
+
+    /**
+     * With a finite back buffer, records where a fully appended segment can
+     * be removed up to (see {@link randomAccessTimes}). They are placed by the
+     * earlier of where the segment was placed and where the buffer ends, so a
+     * removal ends early rather than late if the browser buffered it other
+     * than computed (e.g. 'sequence' mode drifting from the manifest's times).
+     * If they can't be read, the last recorded one is dropped too: the segment
+     * may continue the group of frames it starts.
+     */
+    private recordRandomAccessTimes(buffered: BufferedSegment): void {
+        if (!Number.isFinite(this.options.backBuffer)) return
+        const segment = buffered.segment
+        const range = this.getMediaTimeRange(segment)
+        const times = range && getRandomAccessTimes(segment)
+        const ranges = this.sourceBufferController!.buffered.ranges
+        if (!times || ranges.length === 0) {
+            this.randomAccessTimes.pop()
+            return
+        }
+        // Media time to presentation time.
+        const offset = Math.min(
+            buffered.startTime - range.start,
+            ranges[ranges.length - 1][1] - range.end
+        )
+        for (const time of times) {
+            const placed = time + offset
+            // A segment placed at or before what is recorded (e.g. re-placed
+            // after the browser dropped it) supersedes it.
+            while ((this.randomAccessTimes.at(-1) ?? -Infinity) >= placed)
+                this.randomAccessTimes.pop()
+            this.randomAccessTimes.push(placed)
+        }
+    }
+
+    /**
+     * Removes the media more than the back buffer behind the playhead, up to
+     * {@link BACK_BUFFER_MARGIN} before the last random access point at or
+     * before then.
+     */
+    private async removeBackBuffer(): Promise<void> {
+        const backBuffer = this.options.backBuffer
+        if (!Number.isFinite(backBuffer) || !this.mediaSourceOpen) return
+        // Where the browser buffered a random access point may be up to the
+        // margin from where it's recorded: one recorded early means the
+        // removal continues to the next random access point (see
+        // BACK_BUFFER_MARGIN), which must not be within the back buffer.
+        const cutoff =
+            this.playbackController.currentTime -
+            Math.max(0, backBuffer) -
+            BACK_BUFFER_MARGIN
+        const times = this.randomAccessTimes
+        // The last random access point at or before the cutoff, but the last
+        // recorded: the group of frames it starts may continue in the next
+        // segment, with frames presented before it.
+        let index = -1
+        while (index + 2 < times.length && times[index + 1] <= cutoff) index++
+        if (index < 0) return
+        const end = times[index] - BACK_BUFFER_MARGIN
+        const buffered = this.sourceBufferController!.buffered
+        if (buffered.empty) return
+        const start = buffered.ranges[0][0]
+        if (end - start < MIN_BACK_BUFFER_REMOVAL) return
+        logDebug(
+            this,
+            `removing the back buffer: ${start.toFixed(4)}-${end.toFixed(4)}`
+        )
+        // The removed media's random access points, but the one it ends
+        // before.
+        times.splice(0, index)
+        await this.sourceBufferController!.remove(0, end)
     }
 
     private abortCurrentSegment() {
@@ -1052,7 +1199,10 @@ export class BufferingControllerImpl
     getBufferedTime(): number {
         if (!this.active) return 0
         const time = this.playbackController.currentTime
-        const range = this.sourceBufferController!.buffered.getRangeAt(time)
+        const range = this.sourceBufferController!.buffered.getRangeAt(
+            time,
+            BUFFERED_TIME_TOLERANCE
+        )
         if (!range) return 0
         return range[1] - time
     }
@@ -1061,12 +1211,16 @@ export class BufferingControllerImpl
      * Returns true if the playhead has become disconnected from the continuous buffer.
      */
     private needsBufferClear(): boolean {
-        const buffered = this.sourceBufferController!.buffered
-        if (buffered.empty) return false
+        // Slivers left by a removal are ignored: Firefox leaves a few
+        // nanoseconds buffered at a changeType boundary, which no clear
+        // removes, so clearing for them would loop.
+        const range = Array.from(
+            this.sourceBufferController!.buffered.ranges
+        ).find(([start, end]) => end - start >= MIN_BUFFERED_RANGE)
+        if (!range) return false
         const time = this.playbackController.currentTime
         // The source buffer allows multiple ranges, but buffering produces a
         // single contiguous range in practice.
-        const range = buffered.ranges[0]
         if (time > range[1] + 0.5) return true
         if (time >= range[0] - 0.01) return false
         // The playhead is before the buffer. If buffering started for a time at
@@ -1112,6 +1266,7 @@ export class BufferingControllerImpl
         this.bufferedFrom = null
         this.placementPending = null
         this.appendOffset = 0
+        this.randomAccessTimes = []
         this.buffered.clear()
         this._bufferingEnded = false
         this.bufferingQuality = null

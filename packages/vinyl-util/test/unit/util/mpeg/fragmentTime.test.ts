@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { getFragmentTimeRange, getMp4InitTiming } from '@amazon/vinyl-util'
+import {
+    getFragmentRandomAccessTimes,
+    getFragmentTimeRange,
+    getMp4InitTiming,
+} from '@amazon/vinyl-util'
 import { shakaPackagerSegments as shaka } from './shakaPackagerSegments'
 
 function concat(...parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -117,6 +121,7 @@ describe('fragmentTime', () => {
             expect(getMp4InitTiming(init(15360, 512))).toEqual({
                 timescale: 15360,
                 defaultSampleDuration: 512,
+                defaultSampleFlags: 0,
                 editMediaTime: 0,
             })
         })
@@ -125,6 +130,7 @@ describe('fragmentTime', () => {
             expect(getMp4InitTiming(init(48000))).toEqual({
                 timescale: 48000,
                 defaultSampleDuration: 0,
+                defaultSampleFlags: 0,
                 editMediaTime: 0,
             })
         })
@@ -136,6 +142,7 @@ describe('fragmentTime', () => {
             expect(getMp4InitTiming(init(15360, 512, elst))).toEqual({
                 timescale: 15360,
                 defaultSampleDuration: 512,
+                defaultSampleFlags: 0,
                 editMediaTime: 1024,
             })
         })
@@ -206,6 +213,7 @@ describe('fragmentTime', () => {
             expect(getMp4InitTiming(data)).toEqual({
                 timescale: 48000,
                 defaultSampleDuration: 1024,
+                defaultSampleFlags: 0,
                 editMediaTime: 0,
                 // And every track's, by track_ID.
                 tracks: new Map([
@@ -214,6 +222,7 @@ describe('fragmentTime', () => {
                         {
                             timescale: 48000,
                             defaultSampleDuration: 1024,
+                            defaultSampleFlags: 0,
                             editMediaTime: 0,
                         },
                     ],
@@ -222,6 +231,7 @@ describe('fragmentTime', () => {
                         {
                             timescale: 15360,
                             defaultSampleDuration: 512,
+                            defaultSampleFlags: 0,
                             editMediaTime: 1024,
                         },
                     ],
@@ -246,6 +256,7 @@ describe('fragmentTime', () => {
             expect(getMp4InitTiming(data)).toEqual({
                 timescale: 90000,
                 defaultSampleDuration: 0,
+                defaultSampleFlags: 0,
                 editMediaTime: 0,
             })
         })
@@ -313,6 +324,7 @@ describe('fragmentTime', () => {
         const timing = {
             timescale: 30,
             defaultSampleDuration: 0,
+            defaultSampleFlags: 0,
             editMediaTime: 0,
         }
 
@@ -443,6 +455,7 @@ describe('fragmentTime', () => {
                 getFragmentTimeRange(data, {
                     timescale: 30,
                     defaultSampleDuration: 2,
+                    defaultSampleFlags: 0,
                     editMediaTime: 0,
                 })
             ).toEqual({ start: 0, end: 4 })
@@ -679,6 +692,7 @@ describe('fragmentTime', () => {
         expect(getMp4InitTiming(moov.buffer)).toEqual({
             timescale: 90000,
             defaultSampleDuration: 0,
+            defaultSampleFlags: 0,
             editMediaTime: 0,
         })
     })
@@ -686,6 +700,260 @@ describe('fragmentTime', () => {
     it('getMp4InitTiming returns null for a zero timescale', () => {
         expect(getMp4InitTiming(init(0))).toBeNull()
     })
+    describe('getFragmentRandomAccessTimes', () => {
+        const SYNC = 0x02000000 // sample_depends_on 2 (an I-frame)
+        const NON_SYNC = 0x01010000 // depends on others, non-sync
+
+        /** A traf for track `trackId` whose samples have these durations. */
+        function traf(options: {
+            readonly trackId?: number
+            readonly decodeTime: number
+            readonly durations: readonly number[]
+            readonly flags?: readonly number[]
+            readonly offsets?: readonly number[]
+            readonly firstSampleFlags?: number
+            readonly tfhdFlags?: number
+        }): Uint8Array<ArrayBuffer> {
+            const trackId = options.trackId ?? 1
+            const tfhd =
+                options.tfhdFlags == null
+                    ? fullBox('tfhd', 0, 0, uint32(trackId))
+                    : fullBox(
+                          'tfhd',
+                          0,
+                          0x20,
+                          uint32(trackId, options.tfhdFlags)
+                      )
+            let trunFlags = 0x100 // sample_duration
+            if (options.firstSampleFlags != null) trunFlags |= 0x04
+            if (options.flags) trunFlags |= 0x400
+            if (options.offsets) trunFlags |= 0x800
+            const samples = options.durations.flatMap((d, i) => [
+                d,
+                ...(options.flags ? [options.flags[i]] : []),
+                ...(options.offsets ? [options.offsets[i]] : []),
+            ])
+            const trun = fullBox(
+                'trun',
+                options.offsets ? 1 : 0,
+                trunFlags,
+                uint32(
+                    options.durations.length,
+                    ...(options.firstSampleFlags != null
+                        ? [options.firstSampleFlags]
+                        : []),
+                    ...samples
+                )
+            )
+            return box(
+                'traf',
+                tfhd,
+                fullBox('tfdt', 0, 0, uint32(options.decodeTime)),
+                trun
+            )
+        }
+
+        /** A media segment: a styp, then a moof of `trafs` (no mdat). */
+        function fragment(...trafs: readonly Uint8Array[]): ArrayBuffer {
+            return concat(
+                box('styp', uint32(0)),
+                box('moof', fullBox('mfhd', 0, 0, uint32(1)), ...trafs)
+            ).buffer
+        }
+
+        const timing = {
+            timescale: 1000,
+            defaultSampleDuration: 0,
+            editMediaTime: 0,
+        }
+
+        it('returns the presentation times of the sync samples', () => {
+            // Decode order I P B B, presented I B B P.
+            const data = fragment(
+                traf({
+                    decodeTime: 2000,
+                    durations: [100, 100, 100, 100],
+                    flags: [SYNC, NON_SYNC, NON_SYNC, NON_SYNC],
+                    offsets: [100, 300, 0, 0],
+                })
+            )
+            expect(getFragmentRandomAccessTimes(data, timing)).toEqual([2.1])
+        })
+
+        it('includes samples presented before their sync sample, in decode order after it', () => {
+            // Decode order I P I B, presented I P B I: the B-frame belongs to
+            // the second sync sample's group.
+            const data = fragment(
+                traf({
+                    decodeTime: 0,
+                    durations: [100, 100, 100, 100],
+                    flags: [SYNC, NON_SYNC, SYNC, NON_SYNC],
+                    offsets: [100, 100, 200, 0],
+                })
+            )
+            expect(getFragmentRandomAccessTimes(data, timing)).toEqual([
+                0.1, 0.3,
+            ])
+        })
+
+        it('returns null for a track not starting with a sync sample', () => {
+            const data = fragment(
+                traf({
+                    decodeTime: 0,
+                    durations: [100, 100],
+                    flags: [NON_SYNC, SYNC],
+                })
+            )
+            expect(getFragmentRandomAccessTimes(data, timing)).toBeNull()
+        })
+
+        it('reads first_sample_flags, then tfhd, then trex default flags', () => {
+            expect(
+                getFragmentRandomAccessTimes(
+                    fragment(
+                        traf({
+                            decodeTime: 0,
+                            durations: [500, 500],
+                            firstSampleFlags: SYNC,
+                            tfhdFlags: NON_SYNC,
+                        })
+                    ),
+                    timing
+                )
+            ).toEqual([0])
+            expect(
+                getFragmentRandomAccessTimes(
+                    fragment(traf({ decodeTime: 0, durations: [500, 500] })),
+                    { ...timing, defaultSampleFlags: NON_SYNC }
+                )
+            ).toBeNull()
+            const trexTiming = getMp4InitTiming(
+                concat(
+                    box('ftyp', uint32(0)),
+                    box(
+                        'moov',
+                        box(
+                            'trak',
+                            fullBox('tkhd', 0, 0, uint32(0, 0, 1)),
+                            box(
+                                'mdia',
+                                fullBox('mdhd', 0, 0, uint32(0, 0, 1000, 0, 0))
+                            )
+                        ),
+                        box(
+                            'mvex',
+                            fullBox(
+                                'trex',
+                                0,
+                                0,
+                                uint32(1, 1, 500, 0, NON_SYNC)
+                            )
+                        )
+                    )
+                ).buffer
+            )!
+            expect(trexTiming.defaultSampleFlags).toBe(NON_SYNC)
+        })
+
+        it('reads tfhd default flags after a default sample size', () => {
+            // base_data_offset, sample_description_index, duration, size, flags
+            const tfhd = fullBox(
+                'tfhd',
+                0,
+                0x3b,
+                uint32(1, 0, 0, 1, 500, 100, NON_SYNC)
+            )
+            const data = box(
+                'moof',
+                box(
+                    'traf',
+                    tfhd,
+                    fullBox('tfdt', 1, 0, uint32(0, 1000)),
+                    fullBox('trun', 0, 0x04, uint32(2, SYNC))
+                )
+            ).buffer
+            expect(getFragmentRandomAccessTimes(data, timing)).toEqual([1])
+        })
+
+        it('counts samples without flags as sync samples (e.g. audio)', () => {
+            expect(
+                getFragmentRandomAccessTimes(
+                    fragment(traf({ decodeTime: 1000, durations: [500, 500] })),
+                    { ...timing, editMediaTime: 500 }
+                )
+            ).toEqual([0.5, 1])
+        })
+
+        it('reads the track with non-sync samples of a muxed segment', () => {
+            const muxed = {
+                ...timing,
+                tracks: new Map([
+                    [1, timing],
+                    [2, { ...timing, timescale: 48000 }],
+                ]),
+            }
+            const data = fragment(
+                traf({
+                    trackId: 1,
+                    decodeTime: 0,
+                    durations: [500, 500],
+                    flags: [SYNC, NON_SYNC],
+                }),
+                traf({ trackId: 2, decodeTime: 0, durations: [1024, 1024] })
+            )
+            expect(getFragmentRandomAccessTimes(data, muxed)).toEqual([0])
+            // Audio first.
+            const audioFirst = fragment(
+                traf({ trackId: 2, decodeTime: 0, durations: [1024, 1024] }),
+                traf({
+                    trackId: 1,
+                    decodeTime: 1000,
+                    durations: [500, 500],
+                    flags: [SYNC, NON_SYNC],
+                })
+            )
+            expect(getFragmentRandomAccessTimes(audioFirst, muxed)).toEqual([1])
+            // Two video tracks.
+            const twoVideo = fragment(
+                traf({
+                    trackId: 1,
+                    decodeTime: 0,
+                    durations: [500, 500],
+                    flags: [SYNC, NON_SYNC],
+                }),
+                traf({
+                    trackId: 2,
+                    decodeTime: 0,
+                    durations: [500, 500],
+                    flags: [SYNC, NON_SYNC],
+                })
+            )
+            expect(getFragmentRandomAccessTimes(twoVideo, muxed)).toBeNull()
+        })
+
+        it('returns null without fragments or decode times, or for other data', () => {
+            expect(
+                getFragmentRandomAccessTimes(new ArrayBuffer(0), timing)
+            ).toBeNull()
+            const noTfdt = box(
+                'moof',
+                box('traf', fullBox('tfhd', 0, 0, uint32(1)))
+            ).buffer
+            expect(getFragmentRandomAccessTimes(noTfdt, timing)).toBeNull()
+            // A run declaring more samples than it has.
+            const truncated = box(
+                'moof',
+                box(
+                    'traf',
+                    fullBox('tfhd', 0, 0, uint32(1)),
+                    fullBox('tfdt', 0, 0, uint32(0)),
+                    fullBox('trun', 0, 0x100, uint32(1000, 500))
+                )
+            ).buffer
+            expect(getFragmentRandomAccessTimes(truncated, timing)).toBeNull()
+        })
+    })
+
     describe('shaka-packager segments', () => {
         function decode(base64: string): ArrayBuffer {
             return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)).buffer
@@ -703,6 +971,20 @@ describe('fragmentTime', () => {
             expect(first!.end).toBeCloseTo(2, 5)
             expect(second!.start).toBeCloseTo(2, 5)
             expect(second!.end).toBeCloseTo(4, 5)
+        })
+
+        it('finds the keyframe each libx264 video segment starts with', () => {
+            const timing = getMp4InitTiming(decode(shaka.videoInit))!
+            const first = getFragmentRandomAccessTimes(
+                decode(shaka.videoMoof1),
+                timing
+            )!
+            const second = getFragmentRandomAccessTimes(
+                decode(shaka.videoMoof2),
+                timing
+            )!
+            expect(first[0]).toBeCloseTo(0, 5)
+            expect(second[0]).toBeCloseTo(2, 5)
         })
 
         it('matches the presentation times of AAC with priming', () => {

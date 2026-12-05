@@ -254,3 +254,131 @@ export function getMpegTsTimeRange(data: ArrayBuffer): MpegTsTimeRange | null {
     end += medianDelta(sorted)
     return { start: start / MPEG_TIMESCALE, end: end / MPEG_TIMESCALE }
 }
+
+/**
+ * How many bytes of each video PES payload are searched for its first slice:
+ * past the access unit delimiter, parameter sets and SEI that precede it.
+ */
+const RANDOM_ACCESS_SEARCH_BYTES = 4096
+
+/**
+ * Whether a NAL unit, by the first byte of its header, is a slice that starts
+ * a random access point (H.264 IDR, H.265 IRAP), another slice (false), or not
+ * a slice (null).
+ */
+function sliceRandomAccess(header: number, hevc: boolean): boolean | null {
+    if (hevc) {
+        const type = (header >> 1) & 0x3f
+        return type <= 31 ? type >= 16 && type <= 23 : null
+    }
+    const type = header & 0x1f
+    return type === 1 || type === 5 ? type === 5 : null
+}
+
+/**
+ * Returns where media before the segment's random access points can be
+ * removed, in seconds of its PES timestamps (as {@link getMpegTsTimeRange}),
+ * ascending. Each is the earliest presentation time of a group of video
+ * access units in decode order from one starting with an H.264 IDR or H.265
+ * IRAP slice to the next: removing media presented before it removes nothing
+ * the group (frames presented before its random access point, like B-frames,
+ * included) decodes from, so playback from it is unaffected. A segment without
+ * video (every audio frame is a random access point) returns the start of its
+ * time range, and one without video access units none. Null if the segment has
+ * no timestamps, its video isn't H.264 or H.265, or it doesn't start with a
+ * random access point (its first frames belong to the previous segment's
+ * group).
+ */
+export function getMpegTsRandomAccessTimes(
+    data: ArrayBuffer
+): readonly number[] | null {
+    const bytes = new Uint8Array(data)
+    const program = findProgram(bytes)
+    if (!program) return null
+    let videoPid = -1
+    let hevc = false
+    for (const [pid, type] of program.streams) {
+        if (!VIDEO_STREAM_TYPES.has(type)) continue
+        if (type !== STREAM_TYPE_H264 && type !== STREAM_TYPE_H265) return null
+        videoPid = pid
+        hevc = type === STREAM_TYPE_H265
+        break
+    }
+    if (videoPid < 0) {
+        const range = getMpegTsTimeRange(data)
+        return range && [range.start]
+    }
+    // The video access units in decode order: their PTS, and whether they
+    // start with a random access slice.
+    const units: { readonly pts: number; random: boolean }[] = []
+    let reference = -1
+    // The current PES's payload so far, until its first slice.
+    let payload: number[] = []
+    let scanned = 0
+    let decided = true
+    const search = () => {
+        // A start code (the zero_byte of a 4-byte one is before it), then the
+        // NAL header.
+        for (; scanned + 3 < payload.length; scanned++) {
+            const i = scanned
+            if (
+                payload[i] !== 0 ||
+                payload[i + 1] !== 0 ||
+                payload[i + 2] !== 1
+            )
+                continue
+            const random = sliceRandomAccess(payload[i + 3], hevc)
+            if (random === null) continue
+            units[units.length - 1].random = random
+            decided = true
+            return
+        }
+        if (payload.length >= RANDOM_ACCESS_SEARCH_BYTES) decided = true
+    }
+    forEachPacket(bytes, (offset, pid, start) => {
+        const end = offset + TS_PACKET_SIZE
+        const unitStart = isUnitStart(bytes, offset)
+        if (pid !== videoPid) {
+            // Every stream's timestamps unwrap together, as in
+            // getMpegTsTimeRange.
+            const type = program.streams.get(pid)
+            if (
+                unitStart &&
+                type !== undefined &&
+                AUDIO_STREAM_TYPES.has(type)
+            ) {
+                const audioPts = readPesPts(bytes, start, end)
+                if (audioPts >= 0)
+                    reference =
+                        reference < 0 ? audioPts : unwrap(audioPts, reference)
+            }
+            return
+        }
+        let p = start
+        if (unitStart) {
+            const headerPts = readPesPts(bytes, start, end)
+            if (headerPts < 0) {
+                decided = true
+                return
+            }
+            const pts = reference < 0 ? headerPts : unwrap(headerPts, reference)
+            reference = pts
+            units.push({ pts, random: false })
+            // The PES header: 9 bytes, then its optional fields.
+            p = start + 9 + bytes[start + 8]
+            payload = []
+            scanned = 0
+            decided = false
+        }
+        if (decided) return
+        for (; p < end; p++) payload.push(bytes[p])
+        search()
+    })
+    if (units.length > 0 && !units[0].random) return null
+    const times: number[] = []
+    for (const unit of units) {
+        if (unit.random) times.push(unit.pts)
+        else times[times.length - 1] = Math.min(times.at(-1)!, unit.pts)
+    }
+    return times.map((t) => t / MPEG_TIMESCALE).sort((a, b) => a - b)
+}
