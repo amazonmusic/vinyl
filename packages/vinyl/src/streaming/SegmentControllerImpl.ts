@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { number, object, type ObjectSchema } from '@amazon/vinyl-validation'
 import type { Mutable, Unsubscribe } from '@amazon/vinyl-util'
 import {
     Abort,
@@ -88,6 +89,14 @@ export interface SegmentControllerImplOptions {
      */
     readonly retainTail: number
 }
+
+export const segmentControllerImplOptionsValidator: ObjectSchema<
+    Partial<SegmentControllerImplOptions>
+> = object({
+    prefetchActive: number().gte(0).optional(),
+    prefetchInactive: number().gte(0).optional(),
+    retainTail: number().gte(0).optional(),
+})
 
 export const defaultSegmentControllerBaseOptions: SegmentControllerImplOptions =
     {

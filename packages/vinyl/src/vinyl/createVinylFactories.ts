@@ -7,29 +7,35 @@ import type { CapabilitiesImplDeps } from '../client/CapabilitiesImpl'
 import { CapabilitiesImpl } from '../client/CapabilitiesImpl'
 import type { Merge, PartialDeep } from '@amazon/vinyl-util'
 import { noop } from '@amazon/vinyl-util'
-import type {
-    PlaybackControllerImplDeps,
-    PlaybackControllerImplOptions,
+import {
+    PlaybackControllerImpl,
+    type PlaybackControllerImplDeps,
+    type PlaybackControllerImplOptions,
+    playbackControllerImplOptionsValidator,
 } from '../playback/PlaybackControllerImpl'
-import { PlaybackControllerImpl } from '../playback/PlaybackControllerImpl'
 import type { PlaybackSourceImplDeps } from '../playback/PlaybackSourceImpl'
 import { PlaybackSourceImpl } from '../playback/PlaybackSourceImpl'
 import {
     createVinylTrackFactories,
     type VinylTrackFactoryDeps,
 } from '../track/createVinylTrackFactories'
-import type {
-    TrackControllerImplDeps,
-    TrackControllerImplOptions,
+import {
+    TrackControllerImpl,
+    type TrackControllerImplDeps,
+    type TrackControllerImplOptions,
+    trackControllerImplOptionsValidator,
 } from '../track/TrackController'
-import { TrackControllerImpl } from '../track/TrackController'
 import { createTrackFactory } from '../track/TrackFactory'
 import type { VinylDeps } from './VinylDeps'
-import { type QualitySelectorImplOptions } from '../streaming/abr/QualitySelectorImpl'
+import {
+    type QualitySelectorImplOptions,
+    qualitySelectorImplOptionsValidator,
+} from '../streaming/abr/QualitySelectorImpl'
 import {
     AdControllerImpl,
     type AdControllerImplDeps,
     type AdControllerImplOptions,
+    adControllerImplOptionsValidator,
 } from '../ad/AdControllerImpl'
 import type { AdBreakResolver } from '../ad/AdBreakResolver'
 import { createDashFactories } from '../track/dash/createDashFactories'
@@ -39,7 +45,7 @@ import {
     type MediaTextTrackProvider,
 } from '../text/mediaTextTrackProvider'
 import type { TextTrackRenderer } from '../text/TextTrackRenderer'
-import { type DrmOptions } from '../drm/DrmOptions'
+import { type DrmOptions, drmOptionsValidator } from '../drm/DrmOptions'
 import { commonEmeFactory } from '../drm/commonEme/CommonEmeFactory'
 import {
     DrmControllerImpl,
@@ -51,10 +57,15 @@ import {
     AutoResetControllerImpl,
     type AutoResetControllerImplDeps,
     type AutoResetControllerImplOptions,
+    autoResetControllerImplOptionsValidator,
 } from '../track/AutoResetController'
 import type { Dependencies, Factories } from '@amazon/vinyl-di'
 import { validateFactories } from '@amazon/vinyl-di'
-import type { ContentStreamingOptions } from '../streaming/ContentStreamingOptions'
+import {
+    type ContentStreamingOptions,
+    contentStreamingOptionsValidator,
+} from '../streaming/ContentStreamingOptions'
+import { any, object, type ObjectSchema } from '@amazon/vinyl-validation'
 import {
     defaultVinylOptions,
     type VinylOptions,
@@ -120,11 +131,29 @@ export interface VinylDependencyOptions {
 }
 
 /**
+ * Validates the options given to `createVinylPlayer` (`configure()` options
+ * are validated by `vinylOptionsValidator`).
+ */
+export const vinylDependencyOptionsValidator: ObjectSchema<VinylDependencyOptions> =
+    object({
+        media: any(),
+        textTrackRenderer: any().optional(),
+        trackController: trackControllerImplOptionsValidator.optional(),
+        playbackController: playbackControllerImplOptionsValidator.optional(),
+        streaming: contentStreamingOptionsValidator.optional(),
+        drm: drmOptionsValidator.partial().optional(),
+        abr: qualitySelectorImplOptionsValidator.partialDeep().optional(),
+        autoReset: autoResetControllerImplOptionsValidator.optional(),
+        adController: adControllerImplOptionsValidator.optional(),
+    })
+
+/**
  * Creates the dependency factories for a standard player.
  *
  * @param options
  */
 export function createVinylFactories(options: VinylDependencyOptions) {
+    vinylDependencyOptionsValidator.assert(options, 'createVinylPlayer')
     return validateFactories({
         options: playerConfigFactory<VinylOptions>(
             defaultVinylOptions,

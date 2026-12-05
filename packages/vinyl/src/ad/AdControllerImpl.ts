@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { number, object, type ObjectSchema } from '@amazon/vinyl-validation'
 import {
     createDisposer,
     createLogPrefix,
@@ -88,6 +89,13 @@ export interface AdControllerImplOptions {
      */
     readonly preloadAheadTime: number
 }
+
+export const adControllerImplOptionsValidator: ObjectSchema<
+    Partial<AdControllerImplOptions>
+> = object({
+    adLoadTimeout: number().gt(0).optional(),
+    preloadAheadTime: number().gte(0).optional(),
+})
 
 export const defaultAdControllerImplOptions: AdControllerImplOptions = {
     adLoadTimeout: 15,
