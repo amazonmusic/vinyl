@@ -51,6 +51,7 @@ describe('withProbedHlsCodecs', () => {
                 duration: 6,
                 sequenceNumber: 0,
                 discontinuity: false,
+                discontinuitySequence: 0,
             },
         ]
     })

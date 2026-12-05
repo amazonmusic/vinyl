@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::adts::{adts_sample_rate, audio_specific_config, is_adts_sync, parse_adts_frames, AdtsFrame};
 use crate::bytes::{at, sub};
-use crate::h264::{access_units, nal_units, parse_sps, NAL_PPS, NAL_SPS};
+use crate::h264::{access_units, merge_field_pairs, nal_units, parse_sps, SpsInfo, NAL_PPS, NAL_SPS};
 use crate::mp4::{
     fragment, init_segment, AudioConfig, Sample, Track, VideoConfig, MPEG_TIMESCALE, NON_SYNC_SAMPLE_FLAGS,
     SYNC_SAMPLE_FLAGS,
@@ -39,16 +39,21 @@ pub const TRACK_AUDIO: u32 = 2;
 /// Converts consecutive MPEG-TS or ADTS segments of one stream into fMP4. Call
 /// [`Transmuxer::transmux`] for each segment in order. The init segment is built from the
 /// first segment with codec configuration and fixes the stream's tracks: a track type that
-/// first appears in a later segment is dropped.
+/// first appears in a later segment is dropped. It is rebuilt when a later segment's codec
+/// configuration (AudioSpecificConfig, SPS or PPS) differs, e.g. after a discontinuity.
 #[derive(Clone, Debug)]
 pub struct Transmuxer {
     /// The track types kept ([`TRACK_VIDEO`] | [`TRACK_AUDIO`]); the others are dropped.
     tracks: u32,
     init_segment: Option<Vec<u8>>,
+    /// Incremented each time the init segment is built.
+    init_version: u32,
     codecs: Vec<u8>,
     sequence_number: u32,
     audio_config: Option<AudioConfig>,
     video_config: Option<VideoConfig>,
+    /// The parsed SPS of `video_config`.
+    video_sps: Option<SpsInfo>,
     audio_track_id: Option<u32>,
     video_track_id: Option<u32>,
     /// The last timestamp seen (90 kHz, unwrapped), to unwrap 33-bit rollover.
@@ -78,10 +83,12 @@ impl Transmuxer {
         Transmuxer {
             tracks,
             init_segment: None,
+            init_version: 0,
             codecs: Vec::new(),
             sequence_number: 1,
             audio_config: None,
             video_config: None,
+            video_sps: None,
             audio_track_id: None,
             video_track_id: None,
             last_timestamp: None,
@@ -94,6 +101,11 @@ impl Transmuxer {
     /// The init segment (`ftyp` + `moov`), once a segment has been transmuxed.
     pub fn init_segment(&self) -> Option<&[u8]> {
         self.init_segment.as_deref()
+    }
+
+    /// A counter that changes each time the init segment does (0 before the first).
+    pub fn init_version(&self) -> u32 {
+        self.init_version
     }
 
     /// The RFC 6381 codec strings of the init segment's tracks, comma-separated, video first
@@ -163,6 +175,38 @@ impl Transmuxer {
         }
         self.init_segment = Some(init_segment(&tracks));
         self.codecs = codecs;
+        self.init_version = self.init_version.wrapping_add(1);
+    }
+
+    /// Takes a segment's codec configuration, (re)building the init segment if it is the first
+    /// or differs from the current one. Once the init segment is built, only its tracks are
+    /// updated.
+    fn update_config(&mut self, video: Option<(VideoConfig, SpsInfo)>, audio: Option<AudioConfig>) {
+        let first = self.init_segment.is_none();
+        let mut changed = first;
+        if let Some((config, sps)) = video {
+            if (first || self.video_track_id.is_some()) && self.video_config.as_ref() != Some(&config) {
+                self.video_config = Some(config);
+                self.video_sps = Some(sps);
+                changed = true;
+            }
+        }
+        if let Some(config) = audio {
+            if (first || self.audio_track_id.is_some()) && self.audio_config.as_ref() != Some(&config) {
+                if let Some(old) = &self.audio_config {
+                    // Continue in the new timescale.
+                    if old.sample_rate != 0 && old.sample_rate != config.sample_rate {
+                        self.next_audio_time = self.next_audio_time.saturating_mul(u64::from(config.sample_rate))
+                            / u64::from(old.sample_rate);
+                    }
+                }
+                self.audio_config = Some(config);
+                changed = true;
+            }
+        }
+        if changed {
+            self.build_init_segment();
+        }
     }
 
     fn next_sequence_number(&mut self) -> u32 {
@@ -177,9 +221,8 @@ impl Transmuxer {
         }
         let frames = parse_adts_frames(data);
         let Some(first) = frames.first() else { return Err(Error("No ADTS frames found in segment")) };
-        if self.init_segment.is_none() {
-            self.audio_config = Some(audio_config(first)?);
-            self.build_init_segment();
+        if self.init_segment.is_none() || self.audio_track_id.is_some() {
+            self.update_config(None, Some(audio_config(first)?));
         }
         let (Some(track_id), Some(config)) = (self.audio_track_id, self.audio_config.clone()) else {
             return Err(Error("ADTS segment in a stream without an audio track"));
@@ -245,25 +288,31 @@ impl Transmuxer {
             (Some(s), Some(nalus)) => Some(access_units(&s.data, nalus)),
             _ => None,
         };
-        if self.video_config.is_none() && self.init_segment.is_none() {
-            if let (Some(s), Some((_, kept))) = (video, &video_units) {
-                self.video_config = video_config(&s.data, kept);
-            }
-        }
+        let segment_video_config = match (video, &video_units) {
+            (Some(s), Some((_, kept))) => video_config(&s.data, kept),
+            _ => None,
+        };
 
         // Audio frames and configuration.
         let audio_frames = audio.map(|s| parse_adts_frames(&s.data));
-        if self.audio_config.is_none() && self.init_segment.is_none() {
-            if let Some(first) = audio_frames.as_ref().and_then(|f| f.first()) {
-                self.audio_config = audio_config(first).ok();
-            }
-        }
+        let segment_audio_config = audio_frames.as_ref().and_then(|f| f.first()).and_then(|f| audio_config(f).ok());
 
         if self.init_segment.is_none() {
-            if self.video_config.is_none() && self.audio_config.is_none() {
+            if segment_video_config.is_none() && segment_audio_config.is_none() {
                 return Err(Error("No supported track found in segment"));
             }
-            self.build_init_segment();
+            // An init segment without the video track would drop it for good.
+            if segment_video_config.is_none()
+                && self.tracks & TRACK_VIDEO != 0
+                && streams.iter().any(|s| s.stream_type == STREAM_TYPE_H264)
+            {
+                return Err(Error("No H.264 SPS and PPS found in the first segment with video"));
+            }
+        }
+        self.update_config(segment_video_config, segment_audio_config);
+        let mut video_units = video_units;
+        if let (Some(s), Some((units, kept)), Some(sps)) = (video, &mut video_units, &self.video_sps) {
+            merge_field_pairs(&s.data, units, kept, sps);
         }
 
         let mut media = Vec::with_capacity(data.len());
@@ -342,34 +391,55 @@ impl Transmuxer {
             times.push(t);
         }
 
-        // The frame duration: the median DTS delta between consecutive timestamped units.
-        let mut deltas: Vec<u64> = times
+        // The timestamped units: (index, DTS).
+        let timed: Vec<(usize, u64)> = times.iter().enumerate().filter_map(|(i, t)| t.map(|(d, _)| (i, d))).collect();
+
+        // The frame duration: the median DTS delta per unit between consecutive timestamped
+        // units (several units can share a PES packet), else the SPS's VUI timing, else the
+        // last segment's.
+        let mut deltas: Vec<u64> = timed
             .windows(2)
-            .filter_map(|w| match (w[0], w[1]) {
-                (Some((a, _)), Some((b, _))) if b > a => Some(b - a),
-                _ => None,
+            .filter_map(|w| {
+                let ((i, a), (j, b)) = (w[0], w[1]);
+                let n = (j - i) as u64;
+                (b > a).then(|| (b - a + n / 2) / n)
             })
             .collect();
-        let frame_duration = if deltas.is_empty() { self.video_frame_duration } else { median(&mut deltas) };
+        let frame_duration = if !deltas.is_empty() {
+            median(&mut deltas)
+        } else if let Some(d) = self.video_sps.and_then(|s| s.frame_duration) {
+            u64::from(d)
+        } else {
+            self.video_frame_duration
+        };
         self.video_frame_duration = frame_duration;
 
-        // Fill in units without timestamps of their own.
+        // Fill in units without timestamps of their own: interpolated between timestamped
+        // units, so never past the next one, else extrapolated by the frame duration.
         let mut dts: Vec<u64> = Vec::with_capacity(units.len());
         let mut pts: Vec<u64> = Vec::with_capacity(units.len());
-        let first_timed = times.iter().position(|t| t.is_some());
         let mut cto = 0u64;
+        let mut next_timed = 0usize;
         for (i, t) in times.iter().enumerate() {
             let (d, p) = match t {
                 Some((d, p)) => {
+                    next_timed += 1;
                     cto = p - d;
                     (*d, *p)
                 }
                 None => {
-                    let d = match (i, first_timed) {
-                        (0, None) => self.next_video_dts,
-                        (_, Some(f)) if i < f => {
-                            let (fd, _) = times[f].unwrap_or((0, 0));
-                            fd.saturating_sub((f - i) as u64 * frame_duration)
+                    let previous = next_timed.checked_sub(1).map(|k| timed[k]);
+                    let d = match (previous, timed.get(next_timed)) {
+                        (None, None) => {
+                            if i == 0 {
+                                self.next_video_dts
+                            } else {
+                                dts[i - 1] + frame_duration
+                            }
+                        }
+                        (None, Some(&(f, fd))) => fd.saturating_sub((f - i) as u64 * frame_duration),
+                        (Some((a_i, a)), Some(&(b_i, b))) if b > a => {
+                            a + (b - a).saturating_mul((i - a_i) as u64) / (b_i - a_i) as u64
                         }
                         _ => dts[i - 1] + frame_duration,
                     };
@@ -441,11 +511,11 @@ fn audio_config(frame: &AdtsFrame) -> Result<AudioConfig, Error> {
     })
 }
 
-fn video_config(data: &[u8], nalus: &[crate::h264::Nalu]) -> Option<VideoConfig> {
+fn video_config(data: &[u8], nalus: &[crate::h264::Nalu]) -> Option<(VideoConfig, SpsInfo)> {
     let sps = nalus.iter().find(|n| n.kind(data) == NAL_SPS)?.bytes(data);
     let pps = nalus.iter().find(|n| n.kind(data) == NAL_PPS)?.bytes(data);
     let info = parse_sps(sps)?;
-    Some(VideoConfig {
+    let config = VideoConfig {
         width: info.width,
         height: info.height,
         sps: sps.to_vec(),
@@ -453,7 +523,8 @@ fn video_config(data: &[u8], nalus: &[crate::h264::Nalu]) -> Option<VideoConfig>
         profile_idc: info.profile_idc,
         profile_compatibility: info.profile_compatibility,
         level_idc: info.level_idc,
-    })
+    };
+    Some((config, info))
 }
 
 /// A 90 kHz time in a `timescale`, rounded.

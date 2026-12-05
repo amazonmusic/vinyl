@@ -323,20 +323,367 @@ fn uses_pts_and_dts_for_b_frames() {
 
 #[test]
 fn extrapolates_access_units_sharing_a_pes() {
-    let mut payload = access_unit(true);
+    // Two PES packets of three access units each, 29.97 fps.
+    let three = |idr: bool| {
+        let mut payload = access_unit(idr);
+        payload.extend(access_unit(false));
+        payload.extend(access_unit(false));
+        payload
+    };
+    let seg = video_segment(&[(Some(90_000), None, three(true)), (Some(90_000 + 3 * 3003), None, three(false))], None);
+    let mut t = Transmuxer::new();
+    let out = t.transmux(&seg).unwrap();
+    let frags = fragments(&out.media_segment);
+    assert_eq!(frags[0].1, 90_000);
+    assert_eq!(frags[0].2.len(), 6);
+    assert!(frags[0].2.iter().all(|s| s.0 == 3003 && s.3 == 0), "{:?}", frags[0].2);
+    assert!((out.duration - 6.0 * 3003.0 / 90000.0).abs() < 1e-9);
+
+    // A following segment without timestamps continues it.
+    let seg = video_segment(&[(None, None, access_unit(false))], None);
+    let frags = fragments(&t.transmux(&seg).unwrap().media_segment);
+    assert_eq!(frags[0].1, 90_000 + 6 * 3003);
+    assert_eq!(frags[0].2[0].0, 3003);
+}
+
+#[test]
+fn interpolates_access_units_between_timestamps_without_overshooting() {
+    // 23.976 fps: 3753.75 ticks a frame, PES packets of 4 and 3 access units, then one.
+    let units = |n: usize, idr: bool| {
+        let mut payload = access_unit(idr);
+        for _ in 1..n {
+            payload.extend(access_unit(false));
+        }
+        payload
+    };
+    let seg = video_segment(
+        &[
+            (Some(90_000), None, units(4, true)),
+            (Some(90_000 + 15_015), None, units(3, false)),
+            (Some(90_000 + 26_276), None, units(1, false)),
+        ],
+        None,
+    );
+    let frags = fragments(&Transmuxer::new().transmux(&seg).unwrap().media_segment);
+    let durations: Vec<u32> = frags[0].2.iter().map(|s| s.0).collect();
+    assert_eq!(durations.len(), 8);
+    assert_eq!(durations[..4].iter().sum::<u32>(), 15_015);
+    assert_eq!(durations[4..7].iter().sum::<u32>(), 11_261);
+    assert!(durations.iter().all(|&d| (3753..=3754).contains(&d)), "{durations:?}");
+}
+
+/// An SPS with VUI timing `num_units_in_tick` / `time_scale`.
+fn sps_with_timing(num_units_in_tick: u32, time_scale: u32) -> Vec<u8> {
+    let mut w = BitWriter::default();
+    w.bits(0x67, 8);
+    w.bits(77, 8);
+    w.bits(0x40, 8);
+    w.bits(31, 8);
+    w.ue(0);
+    w.ue(0);
+    w.ue(0);
+    w.ue(0);
+    w.ue(1);
+    w.bits(0, 1);
+    w.ue(79); // 1280
+    w.ue(44); // 720
+    w.bits(1, 1); // frame_mbs_only
+    w.bits(1, 1);
+    w.bits(0, 1); // no cropping
+    w.bits(1, 1); // vui_parameters_present_flag
+    w.bits(1, 1); // aspect_ratio_info_present_flag
+    w.bits(255, 8); // Extended_SAR
+    w.bits(1, 16);
+    w.bits(1, 16);
+    w.bits(0, 1); // overscan
+    w.bits(1, 1); // video_signal_type_present_flag
+    w.bits(5, 3);
+    w.bits(0, 1);
+    w.bits(1, 1); // colour_description_present_flag
+    w.bits(0x010101, 24);
+    w.bits(0, 1); // chroma_loc
+    w.bits(1, 1); // timing_info_present_flag
+    w.bits(num_units_in_tick, 32);
+    w.bits(time_scale, 32);
+    w.bits(1, 1); // fixed_frame_rate_flag
+    w.bits(1, 1); // stop bit (the rest of the VUI isn't read)
+    w.finish()
+}
+
+#[test]
+fn takes_the_frame_duration_from_the_sps_timing_info() {
+    let mut payload = vec![0, 0, 0, 1];
+    payload.extend(sps_with_timing(1001, 60_000));
+    payload.extend_from_slice(&[0, 0, 0, 1]);
+    payload.extend_from_slice(&PPS);
+    payload.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x55]);
     payload.extend(access_unit(false));
     payload.extend(access_unit(false));
     let seg = video_segment(&[(Some(90_000), None, payload)], None);
     let mut t = Transmuxer::new();
     let frags = fragments(&t.transmux(&seg).unwrap().media_segment);
-    assert_eq!(frags[0].1, 90_000);
-    assert!(frags[0].2.iter().all(|s| s.0 == 3754 && s.3 == 0));
+    assert_eq!(t.codecs(), b"avc1.4d401f");
     assert_eq!(frags[0].2.len(), 3);
+    assert!(frags[0].2.iter().all(|s| s.0 == 3003), "{:?}", frags[0].2);
+}
 
-    // A following segment without timestamps continues it.
-    let seg = video_segment(&[(None, None, access_unit(false))], None);
-    let frags = fragments(&t.transmux(&seg).unwrap().media_segment);
-    assert_eq!(frags[0].1, 90_000 + 3 * 3754);
+/// An interlaced (PAFF) Baseline SPS: 1920x1088 as 120x34 map units of field pairs.
+fn interlaced_sps() -> Vec<u8> {
+    let mut w = BitWriter::default();
+    w.bits(0x67, 8);
+    w.bits(66, 8);
+    w.bits(0xc0, 8);
+    w.bits(40, 8);
+    w.ue(0);
+    w.ue(0); // log2_max_frame_num_minus4: 4-bit frame_num
+    w.ue(0);
+    w.ue(0);
+    w.ue(1);
+    w.bits(0, 1);
+    w.ue(119);
+    w.ue(33);
+    w.bits(0, 1); // frame_mbs_only_flag
+    w.bits(0, 1); // mb_adaptive_frame_field_flag
+    w.bits(1, 1);
+    w.bits(0, 1); // no cropping
+    w.bits(0, 1); // no VUI
+    w.bits(1, 1);
+    w.finish()
+}
+
+/// A field slice NAL unit: first_mb_in_slice 0, `frame_num`, `bottom_field_flag`.
+fn field_slice(nal_header: u8, frame_num: u32, bottom: bool) -> Vec<u8> {
+    let mut w = BitWriter::default();
+    w.bits(u32::from(nal_header), 8);
+    w.ue(0); // first_mb_in_slice
+    w.ue(if nal_header & 0x1f == 5 { 7 } else { 5 }); // slice_type
+    w.ue(0); // pic_parameter_set_id
+    w.bits(frame_num, 4);
+    w.bits(1, 1); // field_pic_flag
+    w.bits(u32::from(bottom), 1);
+    w.bits(0xaa, 8);
+    w.bits(1, 1);
+    let mut nalu = vec![0, 0, 0, 1];
+    nalu.extend(w.finish());
+    nalu.extend(core::iter::repeat_n(0x55, 50));
+    nalu
+}
+
+/// One PAFF frame: AUD, (SPS, PPS,) top field, AUD, bottom field.
+fn paff_frame(frame: u32) -> (Vec<u8>, Vec<u8>) {
+    let (first, second) = if frame == 0 { (0x65, 0x41) } else { (0x41, 0x41) };
+    let mut top = vec![0, 0, 0, 1, 0x09, 0xf0];
+    if frame == 0 {
+        top.extend_from_slice(&[0, 0, 0, 1]);
+        top.extend(interlaced_sps());
+        top.extend_from_slice(&[0, 0, 0, 1]);
+        top.extend_from_slice(&PPS);
+    }
+    top.extend(field_slice(first, frame % 16, false));
+    let mut bottom = vec![0, 0, 0, 1, 0x09, 0xf0];
+    bottom.extend(field_slice(second, frame % 16, true));
+    (top, bottom)
+}
+
+#[test]
+fn makes_one_sample_of_each_paff_field_pair() {
+    // 6 frames at 29.97 fps, both fields in one PES packet.
+    let frames: Vec<_> = (0..6u32)
+        .map(|f| {
+            let (mut top, bottom) = paff_frame(f);
+            top.extend(bottom);
+            (Some(900_000 + u64::from(f) * 3003), None, top)
+        })
+        .collect();
+    let mut t = Transmuxer::new();
+    let out = t.transmux(&video_segment(&frames, None)).unwrap();
+    let frags = fragments(&out.media_segment);
+    assert_eq!(frags[0].1, 900_000);
+    assert_eq!(frags[0].2.len(), 6);
+    assert!(frags[0].2.iter().all(|s| s.0 == 3003), "{:?}", frags[0].2);
+    assert_eq!(frags[0].2[0].2, crate::mp4::SYNC_SAMPLE_FLAGS);
+    assert!(frags[0].2[1..].iter().all(|s| s.2 == crate::mp4::NON_SYNC_SAMPLE_FLAGS));
+    assert!((out.duration - 18018.0 / 90000.0).abs() < 1e-9);
+    // Each sample holds both fields' slices (length-prefixed), the first also the SPS and PPS.
+    let field = field_slice(0x41, 1, false).len() - 4 + 4;
+    assert_eq!(frags[0].2[1].1 as usize, 2 * field);
+
+    // One PES packet per field, timestamped at the field rate.
+    let mut fields = vec![];
+    for f in 0..6u32 {
+        let (top, bottom) = paff_frame(f);
+        let pts = 900_000 + u64::from(f) * 3003;
+        fields.push((Some(pts), None, top));
+        fields.push((Some(pts + 1501), None, bottom));
+    }
+    let frags = fragments(&Transmuxer::new().transmux(&video_segment(&fields, None)).unwrap().media_segment);
+    assert_eq!(frags[0].2.len(), 6);
+    assert!(frags[0].2.iter().all(|s| s.0 == 3003), "{:?}", frags[0].2);
+
+    // Fields that aren't a complementary pair (same parity, or another frame_num) stay apart.
+    let mut payload = paff_frame(0).0;
+    payload.extend(field_slice(0x41, 1, false));
+    payload.extend(field_slice(0x41, 2, true));
+    let frags = fragments(
+        &Transmuxer::new().transmux(&video_segment(&[(Some(0), None, payload)], None)).unwrap().media_segment,
+    );
+    assert_eq!(frags[0].2.len(), 3);
+}
+
+#[test]
+fn timestamps_pes_packets_starting_with_a_3_byte_start_code_after_a_trailing_zero() {
+    // Decode order I P B B P B B; each PES payload ends with a zero byte and the next starts
+    // with 00 00 01, which reads as a 4-byte start code across the PES boundary.
+    let d = 3003u64;
+    let b = 900_000u64;
+    let frames = [
+        (0x65u8, b + d, b),
+        (0x41, b + 4 * d, b + d),
+        (0x01, b + 2 * d, b + 2 * d),
+        (0x01, b + 3 * d, b + 3 * d),
+        (0x41, b + 7 * d, b + 4 * d),
+        (0x01, b + 5 * d, b + 5 * d),
+        (0x01, b + 6 * d, b + 6 * d),
+    ];
+    let units: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, &(kind, pts, dts))| {
+            let mut es = vec![0, 0, 1, 0x09, 0xf0];
+            if i == 0 {
+                es.extend_from_slice(&[0, 0, 1]);
+                es.extend(sps());
+                es.extend_from_slice(&[0, 0, 1]);
+                es.extend_from_slice(&PPS);
+            }
+            es.extend_from_slice(&[0, 0, 1, kind, 0x88, 0x84, 0x21, 0x00]);
+            (Some(pts), Some(dts), es)
+        })
+        .collect();
+    let frags = fragments(&Transmuxer::new().transmux(&video_segment(&units, None)).unwrap().media_segment);
+    assert_eq!(frags[0].1, b);
+    let offsets: Vec<i32> = frags[0].2.iter().map(|s| s.3).collect();
+    assert_eq!(offsets, [3003, 9009, 0, 0, 9009, 0, 0]);
+    assert!(frags[0].2.iter().all(|s| s.0 == 3003));
+}
+
+/// An ADTS frame of AAC-LC with a sampling frequency index and channel configuration.
+fn adts_frame_with(payload: usize, sampling_frequency_index: u8, channels: u8) -> Vec<u8> {
+    let mut f = adts_frame(payload);
+    f[2] = (1 << 6) | (sampling_frequency_index << 2) | (channels >> 2);
+    f[3] = (f[3] & 0x3f) | ((channels & 3) << 6);
+    f
+}
+
+/// A High profile SPS of another size.
+fn high_sps() -> Vec<u8> {
+    let mut w = BitWriter::default();
+    w.bits(0x67, 8);
+    w.bits(100, 8);
+    w.bits(0, 8);
+    w.bits(31, 8);
+    w.ue(0);
+    w.ue(1); // chroma 4:2:0
+    w.ue(0);
+    w.ue(0);
+    w.bits(0, 1);
+    w.bits(0, 1);
+    w.ue(0);
+    w.ue(2);
+    w.ue(1);
+    w.bits(0, 1);
+    w.ue(79); // 1280
+    w.ue(44); // 720
+    w.bits(1, 1);
+    w.bits(1, 1);
+    w.bits(0, 1);
+    w.bits(0, 1);
+    w.bits(1, 1);
+    w.finish()
+}
+
+#[test]
+fn rebuilds_the_init_segment_when_the_codec_configuration_changes() {
+    let mut t = Transmuxer::new();
+    assert_eq!(t.init_version(), 0);
+    let seg = video_segment(
+        &[(Some(900_000), None, access_unit(true)), (Some(903_003), None, access_unit(false))],
+        Some((900_000, 4)),
+    );
+    t.transmux(&seg).unwrap();
+    let first = t.init_segment().unwrap().to_vec();
+    assert_eq!((t.init_version(), t.codecs()), (1, &b"avc1.42c028,mp4a.40.2"[..]));
+
+    // The same configuration: the same init segment.
+    t.transmux(&seg).unwrap();
+    assert_eq!(t.init_version(), 1);
+    assert_eq!(t.init_segment().unwrap(), &first[..]);
+
+    // After a discontinuity: 48 kHz mono audio, a High profile 720p SPS.
+    let mut out = vec![];
+    pat_pmt(&[(VIDEO_PID, 0x1b), (AUDIO_PID, 0x0f)], &mut out);
+    let mut au = vec![0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1];
+    au.extend(high_sps());
+    au.extend_from_slice(&[0, 0, 0, 1]);
+    au.extend_from_slice(&PPS);
+    au.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x55]);
+    ts_packets(VIDEO_PID, &pes(0xe0, Some(1_800_000), None, &au), &mut out);
+    let mut audio = vec![];
+    for _ in 0..3 {
+        audio.extend(adts_frame_with(100, 3, 1));
+    }
+    ts_packets(AUDIO_PID, &pes(0xc0, Some(1_800_000), None, &audio), &mut out);
+    let frags = fragments(&t.transmux(&out).unwrap().media_segment);
+    assert_eq!((t.init_version(), t.codecs()), (2, &b"avc1.64001f,mp4a.40.2"[..]));
+    let moov = boxes(boxes(t.init_segment().unwrap())[1].1);
+    let tkhd = child(moov[1].1, &[b"tkhd"]);
+    assert_eq!((be32(tkhd, 76) >> 16, be32(tkhd, 80) >> 16), (1280, 720));
+    assert_eq!(be32(child(moov[2].1, &[b"mdia", b"mdhd"]), 12), 48000);
+    assert_eq!(frags[1].1, 960_000, "audio in the new timescale");
+
+    // Back to the first configuration.
+    t.transmux(&seg).unwrap();
+    assert_eq!(t.init_version(), 3);
+    assert_eq!(t.init_segment().unwrap(), &first[..]);
+
+    // Packed audio too.
+    let mut t = Transmuxer::new();
+    t.transmux(&adts_frame(50)).unwrap();
+    t.transmux(&adts_frame(50)).unwrap();
+    assert_eq!(t.init_version(), 1);
+    let frags = fragments(&t.transmux(&adts_frame_with(50, 3, 2)).unwrap().media_segment);
+    assert_eq!(t.init_version(), 2);
+    assert_eq!(be32(child(boxes(boxes(t.init_segment().unwrap())[1].1)[1].1, &[b"mdia", b"mdhd"]), 12), 48000);
+    // 2048 samples at 44.1 kHz continue at 48 kHz.
+    assert_eq!(frags[0].1, 2048 * 48000 / 44100);
+
+    // A track the init segment doesn't have stays out.
+    let mut t = Transmuxer::new();
+    t.transmux(&video_segment(&[(Some(0), None, access_unit(true))], None)).unwrap();
+    t.transmux(&seg).unwrap();
+    assert_eq!((t.init_version(), t.codecs()), (1, &b"avc1.42c028"[..]));
+}
+
+#[test]
+fn waits_for_the_sps_before_building_an_init_segment_with_video() {
+    // A muxed segment whose video has no SPS/PPS (it starts mid-GOP).
+    let no_sps = video_segment(&[(Some(900_000), None, access_unit(false))], Some((900_000, 4)));
+    let mut t = Transmuxer::new();
+    assert_eq!(t.transmux(&no_sps).unwrap_err().0, "No H.264 SPS and PPS found in the first segment with video");
+    assert!(t.init_segment().is_none());
+    assert_eq!(t.init_version(), 0);
+    // The next one with an SPS builds an init segment with both tracks.
+    let seg = video_segment(&[(Some(903_003), None, access_unit(true))], Some((903_003, 4)));
+    t.transmux(&seg).unwrap();
+    assert_eq!((t.init_version(), t.codecs()), (1, &b"avc1.42c028,mp4a.40.2"[..]));
+    // Then segments without one are fine.
+    t.transmux(&no_sps).unwrap();
+    assert_eq!(t.init_version(), 1);
+
+    // Without the video track, the audio is enough.
+    let mut audio = Transmuxer::with_tracks(TRACK_AUDIO);
+    audio.transmux(&no_sps).unwrap();
+    assert_eq!(audio.codecs(), b"mp4a.40.2");
 }
 
 #[test]

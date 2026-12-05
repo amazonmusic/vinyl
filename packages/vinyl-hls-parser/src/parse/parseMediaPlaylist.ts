@@ -28,6 +28,7 @@ const EXT_X_VERSION = '#EXT-X-VERSION:'
 const EXT_X_KEY = '#EXT-X-KEY:'
 const EXT_X_BYTERANGE = '#EXT-X-BYTERANGE:'
 const EXT_X_DISCONTINUITY = '#EXT-X-DISCONTINUITY'
+const EXT_X_DISCONTINUITY_SEQUENCE = '#EXT-X-DISCONTINUITY-SEQUENCE:'
 const EXT_X_PROGRAM_DATE_TIME = '#EXT-X-PROGRAM-DATE-TIME:'
 const EXT_X_MAP = '#EXT-X-MAP:'
 const EXT_X_DEFINE = '#EXT-X-DEFINE:'
@@ -70,6 +71,7 @@ export function parseMediaPlaylist(
     let version = 1
     let targetDuration = 0
     let mediaSequence = 0
+    let discontinuitySequence = 0
     let playlistType: 'VOD' | 'EVENT' | 'LIVE' = 'LIVE'
     let ended = false
 
@@ -140,6 +142,7 @@ export function parseMediaPlaylist(
             previousByteRangeEnd = byteRange
                 ? byteRange.offset + byteRange.length
                 : undefined
+            if (pendingDiscontinuity) discontinuitySequence++
             segments.push({
                 uri,
                 duration,
@@ -148,6 +151,7 @@ export function parseMediaPlaylist(
                 ...(currentMap && { map: currentMap }),
                 ...(byteRange && { byteRange }),
                 discontinuity: pendingDiscontinuity,
+                discontinuitySequence,
                 ...(pendingDateTime && { programDateTime: pendingDateTime }),
             })
 
@@ -158,6 +162,11 @@ export function parseMediaPlaylist(
         } else if (trimmed.startsWith(EXT_X_TARGETDURATION)) {
             targetDuration = Number(
                 trimmed.substring(EXT_X_TARGETDURATION.length)
+            )
+        } else if (trimmed.startsWith(EXT_X_DISCONTINUITY_SEQUENCE)) {
+            // Before any segment (RFC 8216 4.3.3.3).
+            discontinuitySequence = Number(
+                trimmed.substring(EXT_X_DISCONTINUITY_SEQUENCE.length)
             )
         } else if (trimmed.startsWith(EXT_X_MEDIA_SEQUENCE)) {
             mediaSequence = Number(

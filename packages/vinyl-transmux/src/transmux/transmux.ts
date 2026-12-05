@@ -65,7 +65,8 @@ export interface Transmuxer {
 
     /**
      * Frees the transmuxer's WebAssembly memory (its stream state, a few
-     * kilobytes). Optional; a later `transmux()` starts the stream over.
+     * kilobytes). Optional; a later `transmux()` starts the stream over, and
+     * one still waiting for the WebAssembly module rejects.
      */
     dispose(): void
 }
@@ -125,8 +126,16 @@ class WasmTransmuxer implements Transmuxer {
         this.tracks = tracks
     }
 
+    /** Incremented by each {@link dispose}. */
+    private disposals = 0
+
     async transmux(data: ArrayBuffer): Promise<TransmuxResult> {
+        const disposals = this.disposals
         const instance = await getTransmuxWasmInstance()
+        // Disposed while waiting: a handle created now would never be freed.
+        if (disposals !== this.disposals) {
+            throw new Error('The transmuxer was disposed')
+        }
         if (instance !== this.instance) {
             // First use, or the previous instance trapped: start the stream over.
             this.instance = instance
@@ -145,6 +154,7 @@ class WasmTransmuxer implements Transmuxer {
     }
 
     dispose(): void {
+        this.disposals++
         const instance = this.instance
         this.instance = null
         // A discarded instance trapped: its allocator can't be trusted, and

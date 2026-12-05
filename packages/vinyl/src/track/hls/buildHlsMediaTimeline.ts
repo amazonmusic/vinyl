@@ -47,7 +47,7 @@ import type { AdBreakList } from '../../ad/AdBreakInfo'
 import { discoverHlsInterstitials } from '../../ad/discoverHlsInterstitials'
 import { discoverHlsScte35AdBreaks } from '../../ad/discoverHlsScte35AdBreaks'
 import { hlsKeyDrmInfo, type HlsKeyDrmInfoDeps } from './util/hlsKeyDrmInfo'
-import { getHlsVariantStreams } from './util/hlsVariantStreams'
+import { getHlsVariantStreams, isAacCodec } from './util/hlsVariantStreams'
 
 export interface BuildHlsMediaTimelineDeps
     extends CreateSegmentDataProviderDeps, HlsKeyDrmInfoDeps {
@@ -109,12 +109,15 @@ export function buildHlsMediaTimeline(
         // One quality per content type this variant delivers itself.
         for (const contentType of contentTypes) {
             // Muxed audio is appended with the video: video codecs first, then
-            // the audio's. Otherwise, the content type's own codec.
+            // the (AAC) audio's. Otherwise, the content type's own codec.
             const typed = (type: ContentType) =>
                 codecs.filter((c) => codecToContentType(c) === type)
             const qualityCodecs =
                 (contentType === 'video'
-                    ? [...typed('video'), ...(muxed ? typed('audio') : [])]
+                    ? [
+                          ...typed('video'),
+                          ...(muxed ? typed('audio').filter(isAacCodec) : []),
+                      ]
                     : typed(contentType).slice(0, 1)
                 ).join(',') || null
             qualities.push(
@@ -300,6 +303,15 @@ function createHlsQualityData(
 
             // The init and media data both come from the one segment.
             const raw = memoizeProvider(segment.data)
+            // Init segments are cached per decoder id, and an MPEG-TS stream's
+            // codec configuration (and so its init) may change at a
+            // discontinuity (e.g. a stitched ad with another AAC sample rate
+            // or H.264 profile): each discontinuity sequence gets its own
+            // decoder id, which stays the segment's as a live window slides.
+            const discontinuities = hlsSegment.discontinuitySequence
+            const decoderId = discontinuities
+                ? `${metadata.decoderId}#d${discontinuities}`
+                : metadata.decoderId
 
             // MPEG-TS the platform plays: append it as is, initialized by its
             // PAT and PMT. Video qualities' segments are MPEG-TS; audio-only
@@ -318,7 +330,7 @@ function createHlsQualityData(
                     // (and its type changed) for the other container.
                     quality: {
                         ...metadata,
-                        decoderId: `${metadata.decoderId}#${MPEG_TS_MIME_TYPE}`,
+                        decoderId: `${decoderId}#${MPEG_TS_MIME_TYPE}`,
                         mimeType: mpegTsMimeType,
                     },
                     ...segment,
@@ -354,6 +366,7 @@ function createHlsQualityData(
             return {
                 quality: {
                     ...metadata,
+                    decoderId,
                     mimeType: contentTypeToMimeType(
                         metadata.contentType!,
                         metadata.codecs
@@ -391,21 +404,23 @@ export function createTransmuxerRegistry(): Pick<
 export const transmuxerRegistryRef = globalRef(createTransmuxerRegistry)
 
 /**
- * Whether MPEG-TS of `mimeType` is appended natively rather than transmuxed: a
- * `containerOverrides` entry for {@link MPEG_TS_MIME_TYPE} decides, else the
- * platform's MSE support, unless an append of it has failed.
+ * Whether MPEG-TS of `mimeType` is appended natively rather than transmuxed.
+ * Once a native append has failed on the page (the container is
+ * denylisted until `clearCodecDenylist()`), it is always transmuxed, even with
+ * a `containerOverrides` `'allow'`, so the reload after the failure can't fail
+ * the same way. Otherwise a `containerOverrides` entry for
+ * {@link MPEG_TS_MIME_TYPE} decides, else the platform's MSE support.
  */
 export function appendsMpegTs(
     deps: Pick<BuildHlsMediaTimelineDeps, 'capabilities' | 'options'>,
     mimeType: string
 ): boolean {
+    if (isContainerDenylisted(mimeType)) return false
     const override = resolveContainerOverride(
         mimeType,
         deps.options.value.containerOverrides
     )
     if (override) return override === 'allow'
-    // Failed to append despite the platform's support: transmuxed instead.
-    if (isContainerDenylisted(mimeType)) return false
     return deps.capabilities.canPlayTypeMse(mimeType)
 }
 

@@ -111,16 +111,22 @@ player.load({
 > the `'src'` track type.
 >
 > To always transmux MPEG-TS (e.g. on a platform whose native MPEG-TS playback
-> is unreliable), deny the container; to always append it natively, allow it:
+> is unreliable), deny the container; to append it natively even where the
+> platform reports it unsupported, allow it:
 >
 > ```ts
 > player.configure({ containerOverrides: { 'video/mp2t': 'deny' } })
 > ```
 >
-> A variant with muxed audio and video (no `AUDIO` rendition group) is a single
-> video stream carrying both, so `allowedContentTypes: ['audio']` plays nothing
-> for a stream whose audio is only muxed with video. Audio-only variants beside
-> muxed variants are ignored.
+> If a native MPEG-TS append fails, the track reloads transmuxed, and MPEG-TS is
+> transmuxed for the rest of the page's life (in every player, and even with
+> `'allow'`), like a codec that fails to decode is denylisted.
+>
+> A variant with muxed AAC audio and video (no `AUDIO` rendition group) is a
+> single video stream carrying both (other muxed audio codecs, such as AC-3 and
+> MP3, are dropped), so `allowedContentTypes: ['audio']` plays nothing for a
+> stream whose audio is only muxed with video. Audio-only variants beside muxed
+> variants are ignored.
 
 ### Dash Track Configuration
 

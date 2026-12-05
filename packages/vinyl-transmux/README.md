@@ -21,9 +21,12 @@ npm install @amazon/vinyl-transmux
 ## Requirements
 
 Transmuxing needs WebAssembly (the 1.0 feature set only, so any engine with
-WebAssembly runs it). Without it, `transmux()` rejects. The module (about 59 KB,
-18 KB gzipped) is embedded in the package, so there's nothing to host.
-`getMpegTsInitSegment` and `getMpegTsTimeRange` are plain JavaScript.
+WebAssembly runs it). Without it, `transmux()` rejects. The module (about 64 KB,
+20 KB gzipped) is embedded in the package, so there's nothing to host. It's
+imported dynamically on the first `transmux()` (or `preloadTransmuxer()`), so a
+bundler that splits code puts it in its own chunk, which pages that never
+transmux don't load. `getMpegTsInitSegment` and `getMpegTsTimeRange` are plain
+JavaScript.
 
 ## Usage
 

@@ -25,6 +25,7 @@ describe('buildSegmentTimeline', () => {
             duration,
             sequenceNumber: 0,
             discontinuity: false,
+            discontinuitySequence: 0,
             ...(byteRange && { byteRange }),
         }
     }

@@ -17,6 +17,7 @@ import {
     type ChangeEvent,
     clearCodecDenylist,
     isContainerDenylisted,
+    denylistContainerFromMimeType,
     clearSourceBufferQuota,
     type ContentType,
     createEmptyMediaQualityMetadata,
@@ -150,6 +151,13 @@ describe('BufferingControllerImpl', () => {
     /**
      * Creates a source buffer controller that simulates buffering.
      */
+    /**
+     * How much later than appended the simulated source buffer starts
+     * buffering media appended to an empty buffer, e.g. a muxed SourceBuffer
+     * whose buffered range starts at its later track's first sample.
+     */
+    let presentationDelay = 0
+
     function createSourceBufferController(): MockSourceBufferController {
         const sourceBufferController = new MockSourceBufferController()
         sourceBufferController.enqueue.and.callFake(<T>(task: Task<T>) => {
@@ -160,6 +168,7 @@ describe('BufferingControllerImpl', () => {
         let appendWindowStart = 0
         let appendWindowEnd = Number.POSITIVE_INFINITY
         let offset = 0
+        const delay = presentationDelay
 
         sourceBufferController.clear.and.callFake(() => {
             sourceBufferController.buffered.clear()
@@ -188,7 +197,7 @@ describe('BufferingControllerImpl', () => {
                 const appendingTo = offset
                 offset = Math.min(offset + secondsBuffered, appendWindowEnd)
                 sourceBufferController.buffered.add(
-                    Math.max(appendWindowStart, appendingTo),
+                    Math.max(appendWindowStart, appendingTo + delay),
                     offset
                 )
             }
@@ -235,6 +244,25 @@ describe('BufferingControllerImpl', () => {
         mediaSourceController.dispatch('sourceOpen', {})
         await clock.tick(0)
     }
+
+    describe('when the buffer starts after where the first segment was appended', () => {
+        afterEach(() => {
+            presentationDelay = 0
+        })
+
+        it('does not clear and re-append it in a loop', async () => {
+            presentationDelay = 0.023
+            bufferingController = createBufferingController()
+            bufferingController.activate()
+            await open()
+            for (let i = 0; i < 5; i++) await nextPollImmediate()
+            expect(sourceBufferController.clear).not.toHaveBeenCalled()
+            expect(sourceBufferController.buffered.ranges[0][0]).toBeCloseTo(
+                0.023,
+                6
+            )
+        })
+    })
 
     describe('getBufferedTime', () => {
         beforeEach(() => {
@@ -819,6 +847,30 @@ describe('BufferingControllerImpl', () => {
                 contentType: 'video',
             })
             expect(isContainerDenylisted(mimeType)).toBeTrue()
+            expect(getDenylistedCodecs()).toEqual([])
+        })
+
+        it('reloads, without denylisting codecs, when MPEG-TS was already denylisted (e.g. by another player)', async () => {
+            const mimeType = 'video/mp2t; codecs="avc1.4d401f,mp4a.40.2"'
+            denylistContainerFromMimeType(mimeType)
+            setSegmentsWithMimeType(mimeType)
+            bufferingController = createBufferingController()
+            bufferingController.activate()
+            const codecUnsupported = createEventSpy(
+                bufferingController,
+                'codecUnsupported'
+            )
+            sourceBufferController.append.and.rejectWith(
+                new SourceBufferError()
+            )
+
+            await open()
+
+            expect(bufferingController.error).toBeNull()
+            expect(codecUnsupported).toHaveBeenCalledOnceWith({
+                mimeType,
+                contentType: 'video',
+            })
             expect(getDenylistedCodecs()).toEqual([])
         })
 

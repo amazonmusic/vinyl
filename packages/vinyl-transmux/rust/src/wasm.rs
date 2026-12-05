@@ -96,8 +96,6 @@ pub struct Handle {
     media: Vec<u8>,
     duration: f64,
     error: &'static str,
-    init_version: u32,
-    init_len: usize,
 }
 
 #[inline]
@@ -127,8 +125,6 @@ pub extern "C" fn transmuxer_new(tracks: u32) -> *mut Handle {
         media: Vec::new(),
         duration: 0.0,
         error: "",
-        init_version: 0,
-        init_len: 0,
     }))
 }
 
@@ -151,11 +147,6 @@ pub unsafe extern "C" fn transmux(handle: *mut Handle, ptr: *const u8, len: usiz
         Ok(output) => {
             h.media = output.media_segment;
             h.duration = output.duration;
-            let init_len = h.transmuxer.init_segment().map_or(0, <[u8]>::len);
-            if init_len != h.init_len {
-                h.init_len = init_len;
-                h.init_version = h.init_version.wrapping_add(1);
-            }
             0
         }
         Err(error) => {
@@ -183,7 +174,7 @@ pub unsafe extern "C" fn init_len(handle: *const Handle) -> usize {
 /// `handle` must come from [`transmuxer_new`].
 #[no_mangle]
 pub unsafe extern "C" fn init_version(handle: *const Handle) -> u32 {
-    get(handle).init_version
+    get(handle).transmuxer.init_version()
 }
 
 /// # Safety
