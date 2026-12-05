@@ -289,7 +289,42 @@ export interface BufferingControllerImplOptions {
      * Default: 'segments'
      */
     readonly appendMode: AppendMode
+
+    /**
+     * Seconds of media to keep buffered behind the playhead. Media before it
+     * is removed as buffering continues, freeing the browser's buffer quota.
+     * Removals end at the start of a segment (see {@link segmentStarts}), and
+     * keep at least the whole segment before the one at the playhead: at
+     * least this much stays buffered, more by up to a segment or two.
+     * Infinity keeps it all, until the browser evicts media at its quota.
+     * Default: 30
+     */
+    readonly bufferBehind: number
 }
+
+/**
+ * How far before a segment's start a removal ends, and how far
+ * before the buffer behind that start is, in seconds: slack for where the
+ * browser buffers a segment differing from where it was placed (e.g. muxed
+ * tracks ending apart, or 'sequence' mode). A browser removes the frames
+ * decoded from removed ones up to the next keyframe, so a removal ending past
+ * a segment's start would remove the start of the segment; one ending before
+ * it continues to its keyframe.
+ */
+export const BUFFER_BEHIND_MARGIN = 0.2
+
+/**
+ * How far after the playhead the buffer may start and still count as buffered
+ * from it, in seconds: e.g. the first frames presented a little after the
+ * timeline start. Otherwise the buffered time is 0 there, and the whole stream
+ * is appended before playback starts.
+ */
+const BUFFERED_TIME_TOLERANCE = 0.1
+
+/**
+ * The shortest buffered range, in seconds, the buffer clear check considers.
+ */
+const MIN_BUFFERED_RANGE = 0.001
 
 const defaultBufferingControllerOptions = {
     minBuffer: 4.0,
@@ -298,6 +333,7 @@ const defaultBufferingControllerOptions = {
         video: 157286400, // 150 * 1024 * 1024
     },
     appendMode: 'segments',
+    bufferBehind: 30,
 } as const satisfies BufferingControllerImplOptions
 
 /**
@@ -358,6 +394,24 @@ export class BufferingControllerImpl
      * appended.
      */
     private anchorShift: number | null = 0
+
+    /**
+     * Where each fully appended segment starts, in presentation time,
+     * ascending: where a removal can end. Recorded only with a
+     * finite buffer behind.
+     *
+     * This assumes each segment starts with a keyframe. A browser removing
+     * frames also removes every frame decoded from them, up to the next
+     * keyframe, so a removal ending inside a group of frames would remove the
+     * rest of it. Vinyl relies on the same assumption elsewhere: after a seek
+     * or a quality switch, the browser drops the frames before a segment's
+     * first keyframe, so streams whose segments don't start with one already
+     * don't seek or switch cleanly. Removals keep the whole segment before the
+     * one at the playhead, so a segment whose keyframe falls a little after
+     * its start (a group continuing from the previous one) isn't cut into
+     * either.
+     */
+    private segmentStarts: number[] = []
 
     /**
      * The currently buffering quality.
@@ -550,6 +604,7 @@ export class BufferingControllerImpl
     protected async appendNext(): Promise<void> {
         logVerbose(this, 'appendNext')
         const sourceBufferController = this.sourceBufferController!
+        await this.removeBufferBehind()
         const time = this.playbackController.currentTime
 
         const tail = this.tail
@@ -687,6 +742,9 @@ export class BufferingControllerImpl
             if (firstAppend) {
                 this.buffered.push(bufferedSegment)
             }
+        }
+        if (this.appendOffset === byteLength) {
+            this.recordSegmentStart(this.tail!)
         }
         if (!tail) {
             if (firstAppend) {
@@ -861,6 +919,69 @@ export class BufferingControllerImpl
             current = next
         }
         return current
+    }
+
+    /**
+     * With a finite buffer behind, records where a fully appended segment
+     * starts (see {@link segmentStarts}): the earlier of where it was placed
+     * and where the buffer ending with it starts, so a removal ends early
+     * rather than late if the browser buffered it other than computed (e.g.
+     * 'sequence' mode drifting from the manifest's times).
+     */
+    private recordSegmentStart(buffered: BufferedSegment): void {
+        if (!Number.isFinite(this.options.bufferBehind)) return
+        const ranges = this.sourceBufferController!.buffered.ranges
+        if (ranges.length === 0) return
+        const start = Math.min(
+            buffered.startTime,
+            ranges[ranges.length - 1][1] -
+                (buffered.endTime - buffered.startTime)
+        )
+        // A segment placed at or before what is recorded (e.g. re-placed
+        // after the browser dropped it) supersedes it.
+        while ((this.segmentStarts.at(-1) ?? -Infinity) >= start)
+            this.segmentStarts.pop()
+        this.segmentStarts.push(start)
+    }
+
+    /**
+     * Removes the media more than {@link BufferingControllerImplOptions.bufferBehind} behind the playhead, up to
+     * {@link BUFFER_BEHIND_MARGIN} before the start of a segment at least that
+     * margin before then, keeping the whole segment before the one at the
+     * playhead.
+     */
+    private async removeBufferBehind(): Promise<void> {
+        const bufferBehind = this.options.bufferBehind
+        if (!Number.isFinite(bufferBehind) || !this.mediaSourceOpen) return
+        const time = this.playbackController.currentTime
+        const starts = this.segmentStarts
+        // The segment at the playhead, by its start less the margin.
+        let current = -1
+        while (
+            current + 1 < starts.length &&
+            starts[current + 1] <= time - BUFFER_BEHIND_MARGIN
+        )
+            current++
+        // A start recorded early means the removal continues to where the
+        // segment was buffered (its keyframe), which must not be within the
+        // buffer behind.
+        const cutoff = time - Math.max(0, bufferBehind) - BUFFER_BEHIND_MARGIN
+        // The latest start at or before the cutoff, keeping the segment
+        // before the current one.
+        let index = current - 1
+        while (index >= 0 && starts[index] > cutoff) index--
+        if (index < 0) return
+        const end = starts[index] - BUFFER_BEHIND_MARGIN
+        const buffered = this.sourceBufferController!.buffered
+        if (buffered.empty) return
+        const range = buffered.ranges[0]
+        if (end <= range[0]) return
+        logDebug(
+            this,
+            `removing media behind the playhead: ${range[0].toFixed(4)}-${end.toFixed(4)}`
+        )
+        starts.splice(0, index)
+        await this.sourceBufferController!.remove(0, end)
     }
 
     private abortCurrentSegment() {
@@ -1052,7 +1173,10 @@ export class BufferingControllerImpl
     getBufferedTime(): number {
         if (!this.active) return 0
         const time = this.playbackController.currentTime
-        const range = this.sourceBufferController!.buffered.getRangeAt(time)
+        const range = this.sourceBufferController!.buffered.getRangeAt(
+            time,
+            BUFFERED_TIME_TOLERANCE
+        )
         if (!range) return 0
         return range[1] - time
     }
@@ -1061,12 +1185,16 @@ export class BufferingControllerImpl
      * Returns true if the playhead has become disconnected from the continuous buffer.
      */
     private needsBufferClear(): boolean {
-        const buffered = this.sourceBufferController!.buffered
-        if (buffered.empty) return false
+        // Slivers left by a removal are ignored: Firefox leaves a few
+        // nanoseconds buffered at a changeType boundary, which no clear
+        // removes, so clearing for them would loop.
+        const range = Array.from(
+            this.sourceBufferController!.buffered.ranges
+        ).find(([start, end]) => end - start >= MIN_BUFFERED_RANGE)
+        if (!range) return false
         const time = this.playbackController.currentTime
         // The source buffer allows multiple ranges, but buffering produces a
         // single contiguous range in practice.
-        const range = buffered.ranges[0]
         if (time > range[1] + 0.5) return true
         if (time >= range[0] - 0.01) return false
         // The playhead is before the buffer. If buffering started for a time at
@@ -1112,6 +1240,7 @@ export class BufferingControllerImpl
         this.bufferedFrom = null
         this.placementPending = null
         this.appendOffset = 0
+        this.segmentStarts = []
         this.buffered.clear()
         this._bufferingEnded = false
         this.bufferingQuality = null
