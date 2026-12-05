@@ -1,0 +1,3 @@
+# Build outside the package's sources, where git, Prettier and the linters ignore it.
+[build]
+target-dir = "../node_modules/.cache/vinyl-transmux-wasm"

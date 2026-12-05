@@ -5,4 +5,5 @@
 
 import { writeIndexFile } from '@amazon/vinyl-build-utils'
 
-writeIndexFile('./src')
+// The WebAssembly module is imported dynamically (see buildSrc/build.ts).
+writeIndexFile('./src', './src', { ignore: ['**/transmuxWasmBinary.ts'] })

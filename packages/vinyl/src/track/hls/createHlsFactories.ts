@@ -51,7 +51,14 @@ import type { CreateSegmentDataProviderDeps } from '../createSegmentDataProvider
 
 export interface HlsFactoryDeps {
     readonly options: ObservableValue<
-        Pick<VinylOptions, 'abr' | 'audio' | 'allowedContentTypes' | 'text'>
+        Pick<
+            VinylOptions,
+            | 'abr'
+            | 'audio'
+            | 'allowedContentTypes'
+            | 'containerOverrides'
+            | 'text'
+        >
     >
     readonly playbackController: PlaybackController
     readonly playbackSource: PlaybackSource

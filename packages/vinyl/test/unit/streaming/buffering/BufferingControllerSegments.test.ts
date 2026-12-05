@@ -30,6 +30,7 @@ import {
     type Task,
 } from '@amazon/vinyl-util'
 import { Abort } from '@amazon/vinyl-util'
+import { getMpegTsTimeRange } from '@amazon/vinyl-transmux'
 import { useMockLogger } from '@amazon/vinyl-util/testUtil'
 
 const TIMESCALE = 1000
@@ -106,12 +107,70 @@ function createFragment(
         .buffer as ArrayBuffer
 }
 
+/** A TS packet on `pid` whose payload is `payload`, stuffed to 188 bytes. */
+function tsPacket(pid: number, payload: readonly number[]): Uint8Array {
+    const packet = new Uint8Array(188).fill(0xff)
+    packet.set([0x47, 0x40 | (pid >> 8), pid & 0xff, 0x10, ...payload])
+    return packet
+}
+
+/** A 5-byte PES PTS field (90 kHz). */
+function ptsBytes(seconds: number): number[] {
+    const pts = Math.round(seconds * 90_000)
+    const high = Math.floor(pts / 2 ** 30)
+    return [
+        0x21 | (high << 1),
+        (pts >> 22) & 0xff,
+        ((pts >> 14) & 0xfe) | 1,
+        (pts >> 7) & 0xff,
+        ((pts << 1) & 0xfe) | 1,
+    ]
+}
+
+/**
+ * An MPEG-TS segment of H.264 video (PID 0x100) with one PES packet per
+ * second of media in `[start, end)`.
+ */
+function createTsSegment(start: number, end: number): ArrayBuffer {
+    // prettier-ignore
+    const pat = tsPacket(0, [
+        0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00,
+        0x00, 0x01, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ])
+    // prettier-ignore
+    const pmt = tsPacket(0x1000, [
+        0x00, 0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00,
+        0xe1, 0x00, 0xf0, 0x00, 0x1b, 0xe1, 0x00, 0xf0, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ])
+    const pes: Uint8Array[] = []
+    for (let t = start; t < end; t++) {
+        pes.push(
+            tsPacket(0x100, [
+                0x00,
+                0x00,
+                0x01,
+                0xe0,
+                0x00,
+                0x00,
+                0x80,
+                0x80,
+                0x05,
+                ...ptsBytes(t),
+            ])
+        )
+    }
+    return concat(pat, pmt, ...pes).buffer as ArrayBuffer
+}
+
 interface SegmentSpec {
     /** Manifest start and end times. */
     readonly start: number
     readonly end: number
     /** Media decode times of the segment's samples; null for non-mp4 data. */
     readonly media: readonly [number, number] | null
+    /** The media is MPEG-TS, appended natively. */
+    readonly mpegTs?: boolean
     /** The samples' composition time offset, in seconds. */
     readonly compositionOffset?: number
     readonly mediaTimeOffset?: number
@@ -159,21 +218,25 @@ describe('BufferingControllerImpl in segments mode', () => {
             }
             const segment: MockSegment = {
                 initData,
-                data: spec.media
-                    ? createFragment(
-                          spec.media[0],
-                          spec.media[1],
-                          spec.size,
-                          spec.compositionOffset
-                      )
-                    : new ArrayBuffer(spec.size ?? 1),
+                data: spec.mpegTs
+                    ? createTsSegment(spec.media![0], spec.media![1])
+                    : spec.media
+                      ? createFragment(
+                            spec.media[0],
+                            spec.media[1],
+                            spec.size,
+                            spec.compositionOffset
+                        )
+                      : new ArrayBuffer(spec.size ?? 1),
                 timestampOffset: spec.start,
                 ...(spec.mediaTimeOffset != null
                     ? { mediaTimeOffset: spec.mediaTimeOffset }
                     : {}),
                 startTime: spec.start,
                 endTime: spec.end,
-                quality: quality(decoderId),
+                quality: spec.mpegTs
+                    ? { ...quality(decoderId), mimeType: 'video/mp2t' }
+                    : quality(decoderId),
             }
             return segment
         })
@@ -240,7 +303,10 @@ describe('BufferingControllerImpl in segments mode', () => {
             return Promise.resolve()
         })
         controller.append.and.callFake((data: ArrayBuffer) => {
-            const range = timing && getFragmentTimeRange(data, timing)
+            const range =
+                new Uint8Array(data)[0] === 0x47
+                    ? getMpegTsTimeRange(data)
+                    : timing && getFragmentTimeRange(data, timing)
             const start = range && offset + range.start - presentationError
             if (range && start! >= 0)
                 controller.buffered.add(
@@ -584,6 +650,21 @@ describe('BufferingControllerImpl in segments mode', () => {
             await open()
             // The playlist time is the reference: segment 0 is placed at 0–8.
             expect(segmentController.getSegment).toHaveBeenCalledTimes(1)
+        })
+    })
+
+    describe('with MPEG-TS segments (HLS)', () => {
+        it('anchors their PTS at the manifest time', async () => {
+            setSegments([
+                { start: 0, end: 10, media: [100, 110], mpegTs: true },
+                { start: 10, end: 20, media: [110, 120], mpegTs: true },
+            ])
+            await open()
+            await setTime(9)
+            expect(
+                sourceBufferController.setTimestampOffset
+            ).toHaveBeenCalledOnceWith(-100)
+            expect(sourceBufferController.buffered.ranges).toEqual([[0, 20]])
         })
     })
 

@@ -24,8 +24,8 @@ resulting in smooth, responsive audio playback.
 ## Footprint
 
 Amazon Vinyl takes an opinionated, zero-runtime-dependency stance. By shedding
-any dependent frameworks or libraries, Amazon Vinyl bundles at 290 kB (90 kB
-gzipped), making it 50-90% smaller than alternatives, which improves
+any dependent frameworks or libraries, Amazon Vinyl bundles at about 400 kB (125
+kB gzipped), making it 50-90% smaller than alternatives, which improves
 performance, compatibility, and project longevity. Provided configuration can be
 tuned to optimize for low-memory or variable network-devices.
 
@@ -64,8 +64,10 @@ browsers, or Safari macOS), and PlayReady (Edge).
 
 Amazon Vinyl supports Dash and HLS streaming via MSE on all browsers listed
 above. DASH plays the ISO-BMFF (MP4/fMP4) and WebM containers. HLS plays fMP4
-and MPEG-TS (transmuxed to fMP4 on the fly). Native HLS with FairPlay DRM is
-supported on Safari and iOS.
+and MPEG-TS: MPEG-TS is appended as is where the platform's MSE supports it
+(e.g. Chromium), and otherwise transmuxed to fMP4 on the fly by a WebAssembly
+transmuxer (Chrome 57+, Firefox 52+, Safari 11+). Native HLS with FairPlay DRM
+is supported on Safari and iOS.
 
 # Extensibility
 

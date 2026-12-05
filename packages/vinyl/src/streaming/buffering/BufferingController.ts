@@ -38,8 +38,13 @@ import type { CodecUnsupportedEvent } from '../StreamingEventMap'
 import { type MediaSourceController } from './MediaSourceController'
 import { SEGMENT_START_AFFORDANCE } from '../SegmentController'
 import { SourceBufferError } from './error/SourceBufferError'
-import { denylistCodecsFromMimeType } from './codecDenylist'
+import {
+    denylistCodecsFromMimeType,
+    denylistContainerFromMimeType,
+} from './codecDenylist'
 import type { AppendMode } from './AppendMode'
+import { getMpegTsTimeRange } from '@amazon/vinyl-transmux'
+import { mimeTypeEssence } from '../../util/media/containerOverrides'
 
 /**
  * The interval to throttle polling the buffer.
@@ -626,6 +631,11 @@ export class BufferingControllerImpl
             await sourceBufferController.setTimestampOffset(
                 streamingSegment.timestampOffset
             )
+            // Record where the browser actually buffers it (see
+            // checkPlacement), e.g. a muxed SourceBuffer whose buffered range
+            // starts at its later track's first sample, so the gap before it
+            // isn't cleared and re-appended in a loop.
+            this.placementPending = 'check'
         } else if (reinitialized) {
             // Continue after the buffered segment, as sequence mode does. After a changeType, WebKit appends the next
             // segment at its media time instead, leaving a gap at a period boundary (see docs/ERRATA.md):
@@ -693,8 +703,8 @@ export class BufferingControllerImpl
     }
 
     /**
-     * After an append while buffering from an empty buffer in 'segments' mode,
-     * checks that the browser buffered the media. The browser's timing may
+     * After an append while buffering from an empty buffer, checks that the
+     * browser buffered the media (in 'sequence' mode, only records where). The browser's timing may
      * differ from the computed media time range (e.g. edit lists, rounding),
      * so the buffer may start other than where the segment was placed; the
      * buffer clear check uses where it actually starts, so re-appending
@@ -748,6 +758,9 @@ export class BufferingControllerImpl
     private getMediaTimeRange(
         segment: SegmentReference<ArrayBuffer>
     ): MediaTimeRange | null {
+        if (mimeTypeEssence(segment.quality.mimeType) === 'video/mp2t') {
+            return getMpegTsTimeRange(segment.data)
+        }
         const timing = getInitTiming(segment.initData)
         return timing && getFragmentTimeRange(segment.data, timing)
     }
@@ -1003,14 +1016,28 @@ export class BufferingControllerImpl
         const mimeType = quality?.mimeType
         const contentType = quality?.contentType
         if (!mimeType || !contentType) return false
-        // denylistCodecsFromMimeType returns false if all codecs were already
-        // denylisted, which bounds recovery to one attempt per codec.
-        if (!denylistCodecsFromMimeType(mimeType)) return false
-        logWarn(
-            this,
-            'SourceBuffer append failed; denylisting codec and requesting reload:',
-            mimeType
-        )
+        if (mimeTypeEssence(mimeType) === 'video/mp2t') {
+            // A natively appended MPEG-TS failure denylists the container
+            // (never the codecs: transmuxed to fMP4, they may decode). Once it
+            // is denylisted, MPEG-TS is always transmuxed, so the reload can't
+            // fail natively again. A failure after another player denylisted
+            // it reloads too.
+            denylistContainerFromMimeType(mimeType)
+            logWarn(
+                this,
+                'MPEG-TS append failed; denylisting the container and requesting reload:',
+                mimeType
+            )
+        } else {
+            // Returns false if every codec was already denylisted, which
+            // bounds recovery to one attempt per codec.
+            if (!denylistCodecsFromMimeType(mimeType, contentType)) return false
+            logWarn(
+                this,
+                'SourceBuffer append failed; denylisting codec and requesting reload:',
+                mimeType
+            )
+        }
         // A decode failure poisons the MediaSource, so in-place recovery is not
         // possible. Signal a recoverable codec failure; the player reloads the
         // track, and the denylist steers selection to a codec that decodes.

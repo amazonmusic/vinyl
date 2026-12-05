@@ -342,6 +342,30 @@ segment.ts`
         expect(result.segments[0].discontinuity).toBe(false)
         expect(result.segments[1].discontinuity).toBe(true)
         expect(result.segments[2].discontinuity).toBe(false)
+        expect(result.segments.map((s) => s.discontinuitySequence)).toEqual([
+            0, 1, 1,
+        ])
+    })
+
+    it('numbers discontinuities from EXT-X-DISCONTINUITY-SEQUENCE', () => {
+        const manifest = [
+            '#EXTM3U',
+            '#EXT-X-MEDIA-SEQUENCE:20',
+            '#EXT-X-DISCONTINUITY-SEQUENCE:3',
+            '#EXTINF:9,',
+            'seg20.ts',
+            '#EXT-X-DISCONTINUITY',
+            '#EXTINF:9,',
+            'seg21.ts',
+            '#EXTINF:9,',
+            '#EXT-X-DISCONTINUITY',
+            'seg22.ts',
+        ].join('\n')
+
+        const result = parseMediaPlaylist(manifest)
+        expect(result.segments.map((s) => s.discontinuitySequence)).toEqual([
+            3, 4, 5,
+        ])
     })
 
     it('parses program date-time', () => {

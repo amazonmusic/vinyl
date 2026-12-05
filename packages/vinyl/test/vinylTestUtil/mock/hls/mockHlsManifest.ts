@@ -21,6 +21,7 @@ export const mockMediaPlaylist: HlsMediaPlaylist = {
             duration: 6,
             sequenceNumber: 1,
             discontinuity: false,
+            discontinuitySequence: 0,
             map: { uri: 'init.mp4' },
         },
         {
@@ -28,6 +29,7 @@ export const mockMediaPlaylist: HlsMediaPlaylist = {
             duration: 6,
             sequenceNumber: 2,
             discontinuity: false,
+            discontinuitySequence: 0,
             map: { uri: 'init.mp4' },
         },
     ],

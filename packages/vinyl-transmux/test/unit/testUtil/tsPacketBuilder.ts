@@ -74,7 +74,7 @@ export interface PesOptions {
     readonly streamId: number
     readonly payload: Uint8Array
     /** PTS in 90kHz ticks. Omit for no PTS. */
-    readonly pts?: number
+    readonly pts?: number | undefined
     /** If true, use non-zero PES packet length. Default: false (unbounded). */
     readonly knownLength?: boolean
 }
@@ -108,8 +108,10 @@ export function buildPesPacket(opts: PesOptions): Uint8Array {
     pkt[p++] = headerDataLen
 
     if (hasPts) {
-        const pts = opts.pts
-        pkt[p++] = 0x21 | (((pts >> 29) & 0x0e) << 1)
+        // 33 bits: the top 3 apart, as JS bit operations are 32-bit.
+        const high = Math.floor(opts.pts / 2 ** 30) & 0x07
+        const pts = opts.pts % 2 ** 30
+        pkt[p++] = 0x21 | (high << 1)
         pkt[p++] = (pts >> 22) & 0xff
         pkt[p++] = 0x01 | ((pts >> 14) & 0xfe)
         pkt[p++] = (pts >> 7) & 0xff

@@ -30,7 +30,7 @@ describe('createHlsContentTypesValue', () => {
         })
     }
 
-    it('returns audio and video for mixed codecs', async () => {
+    it('returns video only for a muxed variant, which carries the audio', async () => {
         setMainPlaylist({
             variants: [
                 {
@@ -38,8 +38,37 @@ describe('createHlsContentTypesValue', () => {
                     uri: 'v.m3u8',
                     codecs: 'avc1.640015,mp4a.40.2',
                 },
+                // Left out beside the muxed variant.
+                { bandwidth: 64, uri: 'a.m3u8', codecs: 'mp4a.40.2' },
             ],
-            alternativeRenditions: [],
+            // No playlist of its own: the audio is in the variant.
+            alternativeRenditions: [
+                { type: 'AUDIO', groupId: 'aud', name: 'English' },
+            ],
+            sessionData: [],
+        })
+        const result = await createHlsContentTypesValue(deps).value
+        expect(result).toEqual(new Set(['video']))
+    })
+
+    it('returns audio and video for a variant with a demuxed audio group', async () => {
+        setMainPlaylist({
+            variants: [
+                {
+                    bandwidth: 1000,
+                    uri: 'v.m3u8',
+                    codecs: 'avc1.640015,mp4a.40.2',
+                    audioGroup: 'aud',
+                },
+            ],
+            alternativeRenditions: [
+                {
+                    type: 'AUDIO',
+                    groupId: 'aud',
+                    name: 'English',
+                    uri: 'audio.m3u8',
+                },
+            ],
             sessionData: [],
         })
         const result = await createHlsContentTypesValue(deps).value
@@ -183,7 +212,7 @@ describe('createHlsContentTypesValue', () => {
             sessionData: [],
         })
         const result = await createHlsContentTypesValue(deps).value
-        expect(result).toEqual(new Set(['video', 'audio']))
+        expect(result).toEqual(new Set(['video']))
     })
 
     it('treats a variant without codecs as audio, as the media timeline does', async () => {

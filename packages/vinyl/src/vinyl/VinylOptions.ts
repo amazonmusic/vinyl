@@ -17,6 +17,7 @@ import {
     string,
 } from '@amazon/vinyl-validation'
 import type { CodecOverrides } from '../util/media/codecOverrides'
+import type { ContainerOverrides } from '../util/media/containerOverrides'
 import {
     RESTRICTABLE_CONTENT_TYPES,
     type RestrictableContentType,
@@ -67,6 +68,23 @@ export interface VinylOptions {
     readonly codecOverrides: CodecOverrides
 
     /**
+     * Explicit container allow/deny overrides that bypass browser support
+     * detection. Keys are MIME types without parameters (e.g. `"video/mp2t"`),
+     * values are `'allow'` or `'deny'`. A `'deny'` forces media in that
+     * container to be treated as unsupported; an `'allow'` forces it to be
+     * treated as supported.
+     *
+     * HLS MPEG-TS is appended as `video/mp2t` where the platform supports it
+     * and transmuxed to fMP4 otherwise; `{ 'video/mp2t': 'deny' }` always
+     * transmuxes (e.g. on a platform whose native MPEG-TS playback is
+     * unreliable), and `{ 'video/mp2t': 'allow' }` appends natively even where
+     * the platform reports it unsupported. Once a native MPEG-TS append fails,
+     * the track reloads and MPEG-TS is transmuxed for the rest of the page's
+     * life, even with `'allow'`. Empty by default.
+     */
+    readonly containerOverrides: ContainerOverrides
+
+    /**
      * Allow list restricting which media content types (`'audio'`, `'video'`)
      * are streamed. When set, only streams whose content type is in the list
      * are created; all other media streams are ignored. For example,
@@ -98,6 +116,7 @@ export const defaultVinylOptions: VinylOptions = {
     loudnessNormalization: defaultLoudnessNormalizationControllerImplOptions,
     audio: defaultAudioOptions,
     codecOverrides: {},
+    containerOverrides: {},
     allowedContentTypes: null,
     text: {
         // Forced-only captions in the platform's preferred languages (no
@@ -111,6 +130,9 @@ export const vinylOptionsValidator: ObjectSchema<VinylOptions> = object({
     loudnessNormalization: loudnessNormalizationControllerImplOptionsValidator,
     audio: audioOptionsValidator,
     codecOverrides: record(string(), isOneOf('allow', 'deny')),
+    containerOverrides: record(string(), isOneOf('allow', 'deny')).describe(
+        'Container (MIME type, e.g. video/mp2t) allow/deny overrides. Denying video/mp2t transmuxes HLS MPEG-TS instead of appending it natively.'
+    ),
     allowedContentTypes: array(isOneOf(...RESTRICTABLE_CONTENT_TYPES))
         .readonly()
         .describe(

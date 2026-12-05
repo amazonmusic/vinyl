@@ -4,14 +4,21 @@
  */
 
 import {
+    appendsMpegTs,
     buildHlsMediaTimeline,
+    clearCodecDenylist,
+    denylistContainerFromMimeType,
+    createTransmuxerRegistry,
+    transmuxerRegistryRef,
     createDefaultMediaTimelineTransformer,
     createEmptyMediaQualityMetadata,
     defaultDrmKeySystemResolver,
     DrmKeySystem,
     type HlsManifestData,
 } from '@amazon/vinyl'
-import { noop } from '@amazon/vinyl-util'
+import { Abort, noop } from '@amazon/vinyl-util'
+import { overrideGlobalInit } from '@amazon/vinyl-util/testUtil'
+import { getMpegTsInitSegment } from '@amazon/vinyl-transmux'
 import { data } from '@amazon/vinyl-observable'
 import {
     MockCapabilities,
@@ -70,6 +77,9 @@ describe('buildHlsMediaTimeline', () => {
         requestInterceptor: noop,
         segmentRequestInit: undefined,
         drmKeySystemResolver: defaultDrmKeySystemResolver,
+        // MPEG-TS is transmuxed unless a test says the platform plays it.
+        capabilities: { canPlayTypeMse: () => false },
+        options: data({ containerOverrides: {} }),
     }
 
     it('builds a single-period timeline from HLS manifest', () => {
@@ -602,46 +612,488 @@ describe('buildHlsMediaTimeline', () => {
         expect(data).toEqual(jasmine.any(ArrayBuffer))
         const initData = await segment!.initData()
         expect(initData).toEqual(jasmine.any(ArrayBuffer))
+        // The init and media data come from one transmux of one request.
+        expect(fetchSpy).toHaveBeenCalledTimes(1)
         fetchSpy.and.callThrough()
     })
 
-    it('transmuxes only the quality content type of a muxed variant', async () => {
-        const variant = {
-            ...createVariant('v1.m3u8', 128000),
-            codecs: 'avc1.4d401f,mp4a.40.2',
-        }
-        const playlist = {
+    /** A TS packet on `pid` whose payload starts a section. */
+    function tsPacket(pid: number, section: number[]): Uint8Array {
+        const packet = new Uint8Array(188).fill(0xff)
+        packet.set([
+            0x47,
+            0x40 | (pid >> 8),
+            pid & 0xff,
+            0x10,
+            0x00,
+            ...section,
+        ])
+        return packet
+    }
+
+    /**
+     * A muxed MPEG-TS segment's start: a PAT, a PMT declaring H.264 (PID 0x100)
+     * and AAC (PID 0x101), and a video PES packet.
+     */
+    function createMuxedTsSegment(): ArrayBuffer {
+        // prettier-ignore
+        const pat = tsPacket(0, [
+            0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00,
+            0x00, 0x01, 0xf0, 0x00, // program 1 → PMT PID 0x1000
+            0x00, 0x00, 0x00, 0x00, // CRC (unchecked)
+        ])
+        // prettier-ignore
+        const pmt = tsPacket(0x1000, [
+            0x02, 0xb0, 0x17, 0x00, 0x01, 0xc1, 0x00, 0x00,
+            0xe1, 0x00, 0xf0, 0x00, // PCR PID 0x100, no program info
+            0x1b, 0xe1, 0x00, 0xf0, 0x00, // H.264 on 0x100
+            0x0f, 0xe1, 0x01, 0xf0, 0x00, // AAC on 0x101
+            0x00, 0x00, 0x00, 0x00, // CRC (unchecked)
+        ])
+        const pes = tsPacket(0x100, [])
+        pes.set([0x47, 0x41, 0x00, 0x10])
+        // prettier-ignore
+        pes.set([
+            0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05,
+            0x21, 0x00, 0x05, 0xbf, 0x21, // PTS 90000 (1s)
+        ], 4)
+        const segment = new Uint8Array(188 * 3)
+        segment.set(pat, 0)
+        segment.set(pmt, 188)
+        segment.set(pes, 376)
+        return segment.buffer
+    }
+
+    function createTsManifestData(variants: VariantStream[]): HlsManifestData {
+        return createManifestData(variants, {
             targetDuration: 10,
             segments: [{ duration: 10, uri: 'seg0.ts' }],
-        } as unknown as HlsMediaPlaylist
-        const manifestData = createManifestData([variant], playlist)
-        const frameLength = 7 + 100
-        const adts = new Uint8Array(frameLength)
-        adts.set([
-            0xff,
-            0xf1,
-            (1 << 6) | (4 << 2),
-            (2 << 6) | ((frameLength >> 11) & 0x03),
-            (frameLength >> 3) & 0xff,
-            ((frameLength & 0x07) << 5) | 0x1f,
-            0xfc,
-        ])
-        const fetchSpy = spyOn(globalThis, 'fetch').and.callFake(() =>
-            Promise.resolve(new Response(adts.buffer.slice(0)))
-        )
+        } as unknown as HlsMediaPlaylist)
+    }
 
-        const timeline = buildHlsMediaTimeline(deps, manifestData)
-        const qualityOf = (contentType: string) =>
-            timeline.periods[0].qualities.find(
-                (q) => q.metadata.contentType === contentType
-            )!
-        const audio = await qualityOf('audio').getSegment(5)
-        await expectAsync(audio!.data()).toBeResolved()
-        // The video quality's transmuxer drops the audio track, so the audio
-        // data has no track for it.
-        const video = await qualityOf('video').getSegment(5)
-        await expectAsync(video!.data()).toBeRejectedWithError(/no video track/)
-        fetchSpy.and.callThrough()
+    const muxedVariant: VariantStream = {
+        bandwidth: 2_000_000,
+        uri: 'v1.m3u8',
+        codecs: 'mp4a.40.2,avc1.4d401f',
+    }
+
+    it('models a muxed variant as one video quality carrying both codecs', () => {
+        const timeline = buildHlsMediaTimeline(
+            deps,
+            createTsManifestData([muxedVariant])
+        )
+        const qualities = timeline.periods[0].qualities.map((q) => q.metadata)
+        expect(qualities.length).toBe(1)
+        expect(qualities[0].contentType).toBe('video')
+        // Video first, then the audio muxed with it.
+        expect(qualities[0].codecs).toBe('avc1.4d401f,mp4a.40.2')
+        expect(qualities[0].mimeType).toBe(
+            'video/mp4; codecs="avc1.4d401f,mp4a.40.2"'
+        )
+    })
+
+    it('drops muxed audio the transmuxer cannot carry (not AAC)', () => {
+        const qualities = buildHlsMediaTimeline(
+            deps,
+            createTsManifestData([
+                { ...muxedVariant, codecs: 'avc1.4d401f,ac-3' },
+            ])
+        ).periods[0].qualities.map((q) => q.metadata)
+        expect(
+            qualities.map((q) => [q.contentType, q.codecs, q.mimeType])
+        ).toEqual([['video', 'avc1.4d401f', 'video/mp4; codecs="avc1.4d401f"']])
+    })
+
+    it('treats MP3 (mp4a.40.34) muxed with video as not AAC', () => {
+        const qualities = buildHlsMediaTimeline(
+            deps,
+            createTsManifestData([
+                { ...muxedVariant, codecs: 'avc1.4d401f,mp4a.40.34' },
+            ])
+        ).periods[0].qualities.map((q) => q.metadata)
+        expect(qualities.map((q) => [q.contentType, q.codecs])).toEqual([
+            ['video', 'avc1.4d401f'],
+        ])
+    })
+
+    it('leaves out audio-only variants beside muxed variants', () => {
+        const timeline = buildHlsMediaTimeline(
+            deps,
+            createTsManifestData([
+                muxedVariant,
+                { bandwidth: 64_000, uri: 'a.m3u8', codecs: 'mp4a.40.2' },
+            ])
+        )
+        expect(
+            timeline.periods[0].qualities.map((q) => q.metadata.contentType)
+        ).toEqual(['video'])
+    })
+
+    it('keeps video-only for a variant with a demuxed audio group', () => {
+        const timeline = buildHlsMediaTimeline(deps, {
+            ...createTsManifestData([{ ...muxedVariant, audioGroup: 'aud' }]),
+            mainPlaylist: {
+                variants: [{ ...muxedVariant, audioGroup: 'aud' }],
+                alternativeRenditions: [
+                    { type: 'AUDIO', groupId: 'aud', uri: 'a.m3u8', name: 'a' },
+                ],
+            } as unknown as HlsMainPlaylist,
+        })
+        const qualities = timeline.periods[0].qualities.map((q) => q.metadata)
+        expect(qualities.map((q) => [q.contentType, q.codecs])).toEqual([
+            ['video', 'avc1.4d401f'],
+            ['audio', 'mp4a.40.2'],
+        ])
+    })
+
+    it("leaves a muxed variant's audio to the renditions when another variant has a demuxed audio group", () => {
+        const demuxed = { ...muxedVariant, uri: 'v2.m3u8', audioGroup: 'aud' }
+        const timeline = buildHlsMediaTimeline(deps, {
+            ...createTsManifestData([muxedVariant, demuxed]),
+            mainPlaylist: {
+                variants: [muxedVariant, demuxed],
+                alternativeRenditions: [
+                    { type: 'AUDIO', groupId: 'aud', uri: 'a.m3u8', name: 'a' },
+                ],
+            } as unknown as HlsMainPlaylist,
+        })
+        const qualities = timeline.periods[0].qualities.map((q) => q.metadata)
+        // Otherwise the muxed variant's audio plays beside the rendition's.
+        expect(qualities.map((q) => [q.contentType, q.codecs])).toEqual([
+            ['video', 'avc1.4d401f'],
+            ['video', 'avc1.4d401f'],
+            ['audio', 'mp4a.40.2'],
+        ])
+    })
+
+    describe('MPEG-TS segments', () => {
+        let fetchSpy: jasmine.Spy
+
+        beforeEach(() => {
+            const segment = createMuxedTsSegment()
+            fetchSpy = spyOn(globalThis, 'fetch').and.callFake(() =>
+                Promise.resolve(new Response(segment.slice(0)))
+            )
+        })
+
+        async function getMuxedSegment(
+            capabilities: { canPlayTypeMse: (type: string) => boolean },
+            containerOverrides: Record<string, 'allow' | 'deny'> = {}
+        ) {
+            const timeline = buildHlsMediaTimeline(
+                {
+                    ...deps,
+                    capabilities,
+                    options: data({ containerOverrides }),
+                },
+                createTsManifestData([muxedVariant])
+            )
+            return (await timeline.periods[0].qualities[0].getSegment(5))!
+        }
+
+        it('appends them natively when the platform plays MPEG-TS', async () => {
+            const canPlayTypeMse = jasmine
+                .createSpy('canPlayTypeMse')
+                .and.returnValue(true)
+            const segment = await getMuxedSegment({ canPlayTypeMse })
+
+            const mimeType = 'video/mp2t; codecs="avc1.4d401f,mp4a.40.2"'
+            expect(canPlayTypeMse).toHaveBeenCalledWith(mimeType)
+            expect(segment.quality.mimeType).toBe(mimeType)
+            const raw = createMuxedTsSegment()
+            expect(new Uint8Array(await segment.data())).toEqual(
+                new Uint8Array(raw)
+            )
+            // Initialized by the segment's PAT and PMT.
+            expect(new Uint8Array(await segment.initData())).toEqual(
+                new Uint8Array(getMpegTsInitSegment(raw)!)
+            )
+            // The init and media data share one request.
+            expect(fetchSpy).toHaveBeenCalledTimes(1)
+        })
+
+        it('gives natively appended MPEG-TS its own decoder, so a container change reinitializes', async () => {
+            const options = data<{
+                containerOverrides: Record<string, 'allow' | 'deny'>
+            }>({ containerOverrides: {} })
+            const timeline = buildHlsMediaTimeline(
+                {
+                    ...deps,
+                    capabilities: { canPlayTypeMse: () => true },
+                    options,
+                },
+                createTsManifestData([muxedVariant])
+            )
+            const quality = timeline.periods[0].qualities[0]
+            const native = (await quality.getSegment(5))!
+            options.value = { containerOverrides: { 'video/mp2t': 'deny' } }
+            const transmuxed = (await quality.getSegment(5))!
+            expect(native.quality.decoderId).toBe(
+                `${quality.metadata.decoderId}#video/mp2t`
+            )
+            expect(transmuxed.quality.decoderId).toBe(
+                quality.metadata.decoderId
+            )
+        })
+
+        it('gives each discontinuity sequence its own decoder, so a changed codec configuration reinitializes', async () => {
+            const segments = [
+                {
+                    duration: 4,
+                    uri: 's0.ts',
+                    discontinuity: false,
+                    discontinuitySequence: 2,
+                },
+                {
+                    duration: 4,
+                    uri: 's1.ts',
+                    discontinuity: true,
+                    discontinuitySequence: 3,
+                },
+                {
+                    duration: 4,
+                    uri: 's2.ts',
+                    discontinuity: false,
+                    discontinuitySequence: 3,
+                },
+            ]
+            for (const canPlay of [false, true]) {
+                const timeline = buildHlsMediaTimeline(
+                    {
+                        ...deps,
+                        capabilities: { canPlayTypeMse: () => canPlay },
+                    },
+                    createManifestData([muxedVariant], {
+                        targetDuration: 4,
+                        segments,
+                    } as unknown as HlsMediaPlaylist)
+                )
+                const quality = timeline.periods[0].qualities[0]
+                const ids = await Promise.all(
+                    [1, 5, 9].map(
+                        async (t) =>
+                            (await quality.getSegment(t))!.quality.decoderId
+                    )
+                )
+                const native = canPlay ? '#video/mp2t' : ''
+                const base = quality.metadata.decoderId
+                expect(ids)
+                    .withContext(canPlay ? 'native' : 'transmuxed')
+                    .toEqual([
+                        `${base}#d2${native}`,
+                        `${base}#d3${native}`,
+                        `${base}#d3${native}`,
+                    ])
+            }
+        })
+
+        it("doesn't fail the init data when the media data's load is aborted", async () => {
+            const segment = await getMuxedSegment({
+                canPlayTypeMse: () => true,
+            })
+            const dataAbort = new Abort()
+            const initAbort = new Abort()
+            const media = segment.data(dataAbort)
+            const init = segment.initData(initAbort)
+            dataAbort.abort()
+            await expectAsync(media).toBeRejected()
+            expect(new Uint8Array(await init)).toEqual(
+                new Uint8Array(getMpegTsInitSegment(createMuxedTsSegment())!)
+            )
+            expect(fetchSpy).toHaveBeenCalledTimes(1)
+        })
+
+        it("doesn't load for a caller that has already aborted", async () => {
+            const segment = await getMuxedSegment({
+                canPlayTypeMse: () => true,
+            })
+            const abort = new Abort()
+            abort.abort()
+            await expectAsync(segment.data(abort)).toBeRejected()
+            expect(fetchSpy).not.toHaveBeenCalled()
+        })
+
+        it('aborts the load once every caller has aborted', async () => {
+            const segment = await getMuxedSegment({
+                canPlayTypeMse: () => true,
+            })
+            const dataAbort = new Abort()
+            const initAbort = new Abort()
+            const media = segment.data(dataAbort)
+            const init = segment.initData(initAbort)
+            dataAbort.abort()
+            initAbort.abort()
+            await expectAsync(media).toBeRejected()
+            await expectAsync(init).toBeRejected()
+            // A later caller loads again.
+            expect(await segment.data()).toEqual(jasmine.any(ArrayBuffer))
+            expect(fetchSpy).toHaveBeenCalledTimes(2)
+        })
+
+        it('rejects the init data of a segment without a PAT and PMT', async () => {
+            fetchSpy.and.callFake(() =>
+                Promise.resolve(new Response(new Uint8Array(188).fill(0xff)))
+            )
+            const segment = await getMuxedSegment({
+                canPlayTypeMse: () => true,
+            })
+            await expectAsync(segment.initData()).toBeRejectedWithError(
+                /no PAT and PMT/
+            )
+        })
+
+        describe('when transmuxed', () => {
+            let register: jasmine.Spy
+            beforeEach(() => {
+                register = jasmine.createSpy('register')
+            })
+            overrideGlobalInit(transmuxerRegistryRef, () => ({
+                register: (...args: unknown[]) => register(...args),
+            }))
+
+            it('frees the transmuxer with its quality', async () => {
+                const segment = await getMuxedSegment({
+                    canPlayTypeMse: () => false,
+                })
+                await segment.data().catch(noop)
+                await segment.initData().catch(noop)
+                // One transmuxer, registered once.
+                expect(register).toHaveBeenCalledTimes(1)
+                const transmuxer = register.calls.argsFor(0)[1]
+                expect(transmuxer.dispose).toEqual(jasmine.any(Function))
+            })
+        })
+
+        it('transmuxes them when containerOverrides denies video/mp2t', async () => {
+            const segment = await getMuxedSegment(
+                { canPlayTypeMse: () => true },
+                { 'video/mp2t': 'deny' }
+            )
+            expect(segment.quality.mimeType).toBe(
+                'video/mp4; codecs="avc1.4d401f,mp4a.40.2"'
+            )
+        })
+
+        it('appends them natively when containerOverrides allows video/mp2t', async () => {
+            const segment = await getMuxedSegment(
+                { canPlayTypeMse: () => false },
+                { 'video/mp2t': 'allow' }
+            )
+            expect(segment.quality.mimeType).toBe(
+                'video/mp2t; codecs="avc1.4d401f,mp4a.40.2"'
+            )
+        })
+
+        it('transmuxes audio-only playlists, which may be packed audio', async () => {
+            const timeline = buildHlsMediaTimeline(
+                { ...deps, capabilities: { canPlayTypeMse: () => true } },
+                createTsManifestData([
+                    { bandwidth: 64_000, uri: 'a.m3u8', codecs: 'mp4a.40.2' },
+                ])
+            )
+            const segment = await timeline.periods[0].qualities[0].getSegment(5)
+            expect(segment!.quality.mimeType).toBe(
+                'audio/mp4; codecs="mp4a.40.2"'
+            )
+        })
+    })
+
+    describe('createTransmuxerRegistry', () => {
+        it('disposes a finalized transmuxer', () => {
+            const original = globalThis.FinalizationRegistry
+            let finalize: ((held: unknown) => void) | undefined
+            globalThis.FinalizationRegistry = class {
+                constructor(callback: (held: unknown) => void) {
+                    finalize = callback
+                }
+                register() {}
+            } as unknown as typeof FinalizationRegistry
+            try {
+                expect(createTransmuxerRegistry()).not.toBeNull()
+                const dispose = jasmine.createSpy('dispose')
+                finalize!({ dispose })
+                expect(dispose).toHaveBeenCalledOnceWith()
+            } finally {
+                globalThis.FinalizationRegistry = original
+            }
+        })
+
+        it('is null without FinalizationRegistry', () => {
+            const original = globalThis.FinalizationRegistry
+            ;(
+                globalThis as { FinalizationRegistry?: unknown }
+            ).FinalizationRegistry = undefined
+            try {
+                expect(createTransmuxerRegistry()).toBeNull()
+            } finally {
+                globalThis.FinalizationRegistry = original
+            }
+        })
+    })
+
+    describe('appendsMpegTs', () => {
+        const mimeType = 'video/mp2t; codecs="avc1.4d401f"'
+
+        it("follows the platform's support without an override", () => {
+            const options = data({ containerOverrides: {} })
+            expect(
+                appendsMpegTs(
+                    { capabilities: { canPlayTypeMse: () => true }, options },
+                    mimeType
+                )
+            ).toBeTrue()
+            expect(
+                appendsMpegTs(
+                    { capabilities: { canPlayTypeMse: () => false }, options },
+                    mimeType
+                )
+            ).toBeFalse()
+        })
+
+        it('transmuxes once an append of MPEG-TS failed', () => {
+            denylistContainerFromMimeType(mimeType)
+            try {
+                const capabilities = { canPlayTypeMse: () => true }
+                expect(
+                    appendsMpegTs(
+                        {
+                            capabilities,
+                            options: data({ containerOverrides: {} }),
+                        },
+                        mimeType
+                    )
+                ).toBeFalse()
+                // Even when allowed, so the reload after the failure can't
+                // fail natively again.
+                expect(
+                    appendsMpegTs(
+                        {
+                            capabilities,
+                            options: data({
+                                containerOverrides: { 'video/mp2t': 'allow' },
+                            }),
+                        },
+                        mimeType
+                    )
+                ).toBeFalse()
+            } finally {
+                clearCodecDenylist()
+            }
+        })
+
+        it('matches the override case-insensitively', () => {
+            expect(
+                appendsMpegTs(
+                    {
+                        capabilities: { canPlayTypeMse: () => true },
+                        options: data({
+                            containerOverrides: { 'Video/MP2T': 'deny' },
+                        }),
+                    },
+                    mimeType
+                )
+            ).toBeFalse()
+        })
     })
 
     it('handles variant without codecs in narrowing', async () => {

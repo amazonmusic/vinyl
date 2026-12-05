@@ -24,6 +24,13 @@ export interface IndexFileOptions {
      * Default: '' (for bundled packages)
      */
     readonly importExtension?: string
+
+    /**
+     * Globs of source files (relative to the working directory, like `dir`)
+     * to leave out of the index, e.g. a module that is only imported
+     * dynamically so it stays out of the main bundle.
+     */
+    readonly ignore?: readonly string[]
 }
 
 /**
@@ -45,7 +52,7 @@ export function writeIndexFile(
     if (footer && !footer.endsWith('\n')) footer += '\n'
 
     const allSrcFiles = glob.sync(`${dir}/**/*.ts`, {
-        ignore: ['**/index.ts', '**/@types/**'],
+        ignore: ['**/index.ts', '**/@types/**', ...(options?.ignore ?? [])],
     })
 
     const relativePaths = allSrcFiles

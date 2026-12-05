@@ -95,8 +95,8 @@ export function buildSps(opts: {
             const count = chroma !== 3 ? 8 : 12
             // List 0: present
             w.writeBit(1)
-            w.writeSe(-8) // delta=-8 → nextScale=0
-            for (let j = 1; j < 16; j++) w.writeSe(0)
+            // delta=-8 → nextScale=0, which ends the list's deltas
+            w.writeSe(-8)
             // Lists 1-5: absent
             for (let i = 1; i < 6; i++) w.writeBit(0)
             // List 6: present (8x8, size=64)

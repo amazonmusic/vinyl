@@ -18,34 +18,73 @@ import type { SegmentReference } from '../../streaming/SegmentReference'
 import type { SegmentDataProvider } from '../../streaming/SegmentDataSlot'
 import { buildSegmentTimeline } from './util/hlsSegmentTime'
 import { getSegmentAtTime } from '../../streaming/util/segment'
-import { resolveUrl } from '@amazon/vinyl-util'
+import {
+    Abort,
+    globalRef,
+    type Maybe,
+    type ReadonlyAbort,
+    resolveUrl,
+    withAbort,
+} from '@amazon/vinyl-util'
 import { codecToContentType, contentTypeToMimeType } from '../mse/codec'
 import {
     createSegmentDataProvider,
     type CreateSegmentDataProviderDeps,
 } from '../createSegmentDataProvider'
 import { hlsByteRangeToMediaRange } from './util/hlsByteRangeToMediaRange'
-import { createTransmuxer } from '@amazon/vinyl-transmux'
+import {
+    createTransmuxer,
+    getMpegTsInitSegment,
+    type Transmuxer,
+    type TransmuxTrack,
+} from '@amazon/vinyl-transmux'
+import type { ObservableValue } from '@amazon/vinyl-observable'
+import type { Capabilities } from '../../client/Capabilities'
+import type { VinylOptions } from '../../vinyl/VinylOptions'
+import { resolveContainerOverride } from '../../util/media/containerOverrides'
+import { isContainerDenylisted } from '../../streaming/buffering/codecDenylist'
 import type { AdBreakList } from '../../ad/AdBreakInfo'
 import { discoverHlsInterstitials } from '../../ad/discoverHlsInterstitials'
 import { discoverHlsScte35AdBreaks } from '../../ad/discoverHlsScte35AdBreaks'
 import { hlsKeyDrmInfo, type HlsKeyDrmInfoDeps } from './util/hlsKeyDrmInfo'
+import { getHlsVariantStreams, isAacCodec } from './util/hlsVariantStreams'
 
 export interface BuildHlsMediaTimelineDeps
     extends CreateSegmentDataProviderDeps, HlsKeyDrmInfoDeps {
     readonly mediaQualityMetadataResolver: HlsMediaQualityMetadataResolver
+
+    /**
+     * Decides whether MPEG-TS segments are appended natively.
+     */
+    readonly capabilities: Pick<Capabilities, 'canPlayTypeMse'>
+
+    /**
+     * `containerOverrides` can force MPEG-TS to be appended natively or
+     * transmuxed (see {@link VinylOptions.containerOverrides}).
+     */
+    readonly options: ObservableValue<Pick<VinylOptions, 'containerOverrides'>>
 }
+
+/**
+ * The MSE MIME type of MPEG-TS.
+ */
+export const MPEG_TS_MIME_TYPE = 'video/mp2t'
 
 /**
  * Builds a MediaTimeline from an HLS manifest.
  * HLS has a single implicit period spanning the full duration.
  *
- * Audio is modeled per source: a variant that carries muxed audio (no separate
- * AUDIO rendition group) contributes an audio quality on its own playlist, while
- * a variant with a demuxed audio group contributes video only — one audio
- * quality is created per AUDIO rendition in the group, each carrying that
- * rendition's language and playlist. Modeling every language as its own audio
- * quality is what lets the timeline's language filter select among them.
+ * Audio is modeled per source. A variant that carries muxed audio and video (no
+ * separate AUDIO rendition group) is one video quality whose codecs include the
+ * audio: its segments are appended, audio and video together, to the video
+ * SourceBuffer. Audio-only variants are then left out, since the muxed
+ * variants already carry the audio; so with
+ * `allowedContentTypes: ['audio']`, a stream whose audio is only muxed with
+ * video has nothing to play. A variant with a demuxed audio group contributes
+ * video only — one audio quality is created per AUDIO rendition in the group,
+ * each carrying that rendition's language and playlist. Modeling every
+ * language as its own audio quality is what lets the timeline's language
+ * filter select among them.
  */
 export function buildHlsMediaTimeline(
     deps: BuildHlsMediaTimelineDeps,
@@ -60,40 +99,33 @@ export function buildHlsMediaTimeline(
 
     const qualities: MediaQualityData[] = []
 
-    for (const variant of mainPlaylist.variants) {
+    for (const { variant, codecs, muxed, contentTypes } of getHlsVariantStreams(
+        mainPlaylist
+    )) {
         const baseMetadata = deps.mediaQualityMetadataResolver(
             variant,
             renditions
         )
-        const codecs = variant.codecs?.split(',') ?? []
-        const contentTypes = new Set(
-            codecs
-                .map((c) => codecToContentType(c))
-                .filter((t): t is ContentType => t != null)
-        )
-        // If no codecs, default to audio (e.g. TS streams).
-        if (contentTypes.size === 0) contentTypes.add('audio')
-
-        const hasDemuxedAudio =
-            variant.audioGroup != null &&
-            audioRenditions.some(
-                (r) => r.groupId === variant.audioGroup && r.uri != null
-            )
-
         // One quality per content type this variant delivers itself.
         for (const contentType of contentTypes) {
-            // Demuxed audio is delivered by its rendition group (built below as
-            // one quality per language), not by the video variant's playlist.
-            if (contentType === 'audio' && hasDemuxedAudio) continue
-            const codec =
-                codecs.find((c) => codecToContentType(c) === contentType) ??
-                null
+            // Muxed audio is appended with the video: video codecs first, then
+            // the (AAC) audio's. Otherwise, the content type's own codec.
+            const typed = (type: ContentType) =>
+                codecs.filter((c) => codecToContentType(c) === type)
+            const qualityCodecs =
+                (contentType === 'video'
+                    ? [
+                          ...typed('video'),
+                          ...(muxed ? typed('audio').filter(isAacCodec) : []),
+                      ]
+                    : typed(contentType).slice(0, 1)
+                ).join(',') || null
             qualities.push(
                 createHlsQualityData(deps, data, baseUrl, variant.uri, {
                     ...baseMetadata,
                     contentType,
-                    mimeType: contentTypeToMimeType(contentType, codec),
-                    codecs: codec,
+                    mimeType: contentTypeToMimeType(contentType, qualityCodecs),
+                    codecs: qualityCodecs,
                 })
             )
         }
@@ -190,7 +222,8 @@ export function buildHlsMediaTimeline(
  * Builds the {@link MediaQualityData} for one HLS quality: its metadata plus a
  * getSegment that fetches from `playlistUri` (the variant playlist for video/
  * muxed qualities, or a rendition playlist for demuxed audio) and either serves
- * fMP4 directly (using its EXT-X-MAP init segment) or transmuxes MPEG-TS/ADTS.
+ * fMP4 directly (using its EXT-X-MAP init segment), appends MPEG-TS natively
+ * (see {@link appendsMpegTs}), or transmuxes MPEG-TS/ADTS to fMP4.
  */
 function createHlsQualityData(
     deps: BuildHlsMediaTimelineDeps,
@@ -199,15 +232,22 @@ function createHlsQualityData(
     playlistUri: string,
     metadata: MediaQualityMetadata
 ): MediaQualityData {
-    // Muxed MPEG-TS carries audio and video; each quality appends to its own
-    // content type's SourceBuffer, which rejects an init segment declaring the
-    // other track.
-    // HLS qualities are audio or video; a codec-less variant is modeled as
-    // audio.
-    const transmuxer = createTransmuxer({
-        track: metadata.contentType === 'video' ? 'video' : 'audio',
-    })
-    return {
+    // Created on first use (natively appended MPEG-TS and fMP4 never need one)
+    // and freed with the quality.
+    let transmuxer: Transmuxer | null = null
+    // The tracks the quality's SourceBuffer takes; it rejects an init segment
+    // declaring another (e.g. audio muxed into a variant whose audio comes
+    // from its rendition group). A codec-less variant is modeled as audio.
+    const codecTypes = new Set(
+        (metadata.codecs?.split(',') ?? []).map((c) => codecToContentType(c))
+    )
+    const tracks: TransmuxTrack[] =
+        metadata.contentType === 'video'
+            ? codecTypes.has('audio')
+                ? ['video', 'audio']
+                : ['video']
+            : ['audio']
+    const quality = {
         metadata,
         async getSegment(
             time: number,
@@ -261,29 +301,187 @@ function createHlsQualityData(
                 }
             }
 
-            // MPEG-TS/ADTS: transmux to fMP4.
-            const transmuxedQuality: MediaQualityMetadata = {
-                ...metadata,
-                mimeType: contentTypeToMimeType(
-                    metadata.contentType!,
-                    metadata.codecs
-                ),
+            // The init and media data both come from the one segment.
+            const raw = memoizeProvider(segment.data)
+            // Init segments are cached per decoder id, and an MPEG-TS stream's
+            // codec configuration (and so its init) may change at a
+            // discontinuity (e.g. a stitched ad with another AAC sample rate
+            // or H.264 profile): each discontinuity sequence gets its own
+            // decoder id, which stays the segment's as a live window slides.
+            const discontinuities = hlsSegment.discontinuitySequence
+            const decoderId = discontinuities
+                ? `${metadata.decoderId}#d${discontinuities}`
+                : metadata.decoderId
+
+            // MPEG-TS the platform plays: append it as is, initialized by its
+            // PAT and PMT. Video qualities' segments are MPEG-TS; audio-only
+            // playlists may be packed audio (ADTS), so audio is transmuxed. A
+            // video quality's content type comes from its codecs, so it has
+            // them. The platform's demuxer only takes the streams the codecs
+            // declare.
+            const mpegTsMimeType = `${MPEG_TS_MIME_TYPE}; codecs="${metadata.codecs}"`
+            if (
+                metadata.contentType === 'video' &&
+                appendsMpegTs(deps, mpegTsMimeType)
+            ) {
+                return {
+                    // Its own decoder: containerOverrides may change between
+                    // segments, and the SourceBuffer must then be initialized
+                    // (and its type changed) for the other container.
+                    quality: {
+                        ...metadata,
+                        decoderId: `${decoderId}#${MPEG_TS_MIME_TYPE}`,
+                        mimeType: mpegTsMimeType,
+                    },
+                    ...segment,
+                    data: raw,
+                    // The init slot outlives the segment: keep only the init.
+                    initData: memoizeProvider(
+                        deriveFrom(raw, (bytes) => {
+                            const init = getMpegTsInitSegment(bytes)
+                            if (!init) {
+                                throw new Error(
+                                    'MPEG-TS segment has no PAT and PMT'
+                                )
+                            }
+                            return init
+                        })
+                    ),
+                }
             }
-            const rawDataProvider = segment.data
+
+            // Otherwise transmux to fMP4.
+            const transmuxed = memoizeProvider(
+                deriveFrom(raw, (bytes) => {
+                    if (!transmuxer) {
+                        transmuxer = createTransmuxer({ tracks })
+                        transmuxerRegistryRef.value?.register(
+                            quality,
+                            transmuxer
+                        )
+                    }
+                    return transmuxer.transmux(bytes)
+                })
+            )
             return {
-                quality: transmuxedQuality,
+                quality: {
+                    ...metadata,
+                    decoderId,
+                    mimeType: contentTypeToMimeType(
+                        metadata.contentType!,
+                        metadata.codecs
+                    ),
+                },
                 ...segment,
-                data: async (abort) => {
-                    const raw = await rawDataProvider(abort)
-                    return transmuxer.transmux(raw).mediaSegment
-                },
-                initData: async (abort) => {
-                    const raw = await rawDataProvider(abort)
-                    return transmuxer.transmux(raw).initSegment
-                },
+                data: async (abort) => (await transmuxed(abort)).mediaSegment,
+                // The init slot outlives the segment: keep only the init.
+                initData: memoizeProvider(
+                    deriveFrom(transmuxed, (result) => result.initSegment)
+                ),
             }
         },
     } satisfies MediaQualityData
+    return quality
+}
+
+/**
+ * Frees transmuxers (their WebAssembly state) once their quality is garbage
+ * collected; timelines are rebuilt per track load and have no dispose. Null
+ * where `FinalizationRegistry` is unavailable.
+ */
+export function createTransmuxerRegistry(): Pick<
+    FinalizationRegistry<Transmuxer>,
+    'register'
+> | null {
+    return typeof FinalizationRegistry === 'function'
+        ? new FinalizationRegistry<Transmuxer>((t) => t.dispose())
+        : null
+}
+
+/**
+ * The page's {@link createTransmuxerRegistry}.
+ */
+export const transmuxerRegistryRef = globalRef(createTransmuxerRegistry)
+
+/**
+ * Whether MPEG-TS of `mimeType` is appended natively rather than transmuxed.
+ * Once a native append has failed on the page (the container is
+ * denylisted until `clearCodecDenylist()`), it is always transmuxed, even with
+ * a `containerOverrides` `'allow'`, so the reload after the failure can't fail
+ * the same way. Otherwise a `containerOverrides` entry for
+ * {@link MPEG_TS_MIME_TYPE} decides, else the platform's MSE support.
+ */
+export function appendsMpegTs(
+    deps: Pick<BuildHlsMediaTimelineDeps, 'capabilities' | 'options'>,
+    mimeType: string
+): boolean {
+    if (isContainerDenylisted(mimeType)) return false
+    const override = resolveContainerOverride(
+        mimeType,
+        deps.options.value.containerOverrides
+    )
+    if (override) return override === 'allow'
+    return deps.capabilities.canPlayTypeMse(mimeType)
+}
+
+/**
+ * Shares one call of `provider` between callers until it fails. Each caller's
+ * abort only stops its own wait; the call is aborted (and a later caller starts
+ * another) once every caller waiting on it has aborted.
+ */
+function memoizeProvider<T>(
+    provider: (abort?: Maybe<ReadonlyAbort>) => Promise<T>
+): (abort?: Maybe<ReadonlyAbort>) => Promise<T> {
+    let shared: {
+        readonly promise: Promise<T>
+        readonly abort: Abort
+        waiting: number
+    } | null = null
+    return (abort) => {
+        if (abort?.aborted()) return Promise.reject(abort.reason!)
+        if (!shared) {
+            const own = new Abort()
+            const entry = { promise: provider(own), abort: own, waiting: 0 }
+            shared = entry
+            // A later call retries.
+            entry.promise.catch(() => {
+                if (shared === entry) shared = null
+            })
+        }
+        const entry = shared
+        // A caller that can't abort keeps the call alive.
+        if (!abort) {
+            entry.waiting = Infinity
+            return entry.promise
+        }
+        entry.waiting++
+        const unsubscribe = abort.onAborted(() => {
+            if (--entry.waiting > 0) return
+            if (shared === entry) shared = null
+            entry.abort.abort(abort.reason!)
+        })
+        const waited = withAbort(entry.promise, abort)
+        // Settled for this caller: its abort no longer counts.
+        void entry.promise.then(unsubscribe, unsubscribe)
+        return waited
+    }
+}
+
+/**
+ * A provider of `map` applied to `source`'s value, for
+ * {@link memoizeProvider} (which then holds the value). It drops `source` once
+ * it has a value, so it can outlive the source's (larger) value.
+ */
+function deriveFrom<S, T>(
+    source: (abort?: Maybe<ReadonlyAbort>) => Promise<S>,
+    map: (value: S) => T | Promise<T>
+): (abort?: Maybe<ReadonlyAbort>) => Promise<T> {
+    let from: typeof source | null = source
+    return async (abort) => {
+        const value = await map(await from!(abort))
+        from = null
+        return value
+    }
 }
 
 async function discoverAdsFromManifest(
