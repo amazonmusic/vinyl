@@ -8,7 +8,7 @@ import type { ContentTypesValue } from '../../streaming/ContentTypesValue'
 import type { ObservableValue } from '@amazon/vinyl-observable'
 import type { HlsManifestData } from './HlsManifestData'
 import type { HlsMainPlaylist } from '@amazon/vinyl-hls-parser'
-import { codecsToContentTypes } from '../mse/codec'
+import { getHlsVariantStreams } from './util/hlsVariantStreams'
 
 export interface HlsContentTypesValueDeps {
     readonly manifestTransformed: ObservableValue<Promise<HlsManifestData>>
@@ -32,25 +32,19 @@ export function createHlsContentTypesValue(
 function getContentTypes(mainPlaylist: HlsMainPlaylist): Set<ContentType> {
     const contentTypes = new Set<ContentType>()
 
-    // Derive content types from variant CODECS attributes.
-    // Only audio and video are relevant for MSE; text (subtitles/CC) is not
-    // appended via SourceBuffer in HLS.
-    for (const variant of mainPlaylist.variants) {
-        if (variant.codecs) {
-            for (const type of codecsToContentTypes(variant.codecs)) {
-                if (type === 'audio' || type === 'video') {
-                    contentTypes.add(type)
-                }
-            }
-        } else {
-            // Without CODECS the media timeline models the variant as audio
-            // (see buildHlsMediaTimeline); stream it rather than nothing.
-            contentTypes.add('audio')
+    // The content types streamed from the variants' playlists (see
+    // buildHlsMediaTimeline): a muxed variant is one video stream. Only audio
+    // and video are relevant for MSE; text (subtitles/CC) is not appended via
+    // SourceBuffer in HLS.
+    for (const { contentTypes: types } of getHlsVariantStreams(mainPlaylist)) {
+        for (const type of types) {
+            if (type === 'audio' || type === 'video') contentTypes.add(type)
         }
     }
 
-    // Add audio/video from separate renditions not already covered by variant codecs.
+    // Audio and video from separate renditions with their own playlists.
     for (const rendition of mainPlaylist.alternativeRenditions) {
+        if (rendition.uri == null) continue
         if (rendition.type === 'AUDIO') contentTypes.add('audio')
         if (rendition.type === 'VIDEO') contentTypes.add('video')
     }

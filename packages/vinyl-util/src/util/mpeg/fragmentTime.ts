@@ -51,7 +51,19 @@ export interface Mp4InitTiming {
      * and media rates aren't applied.
      */
     readonly editMediaTime: number
+
+    /**
+     * The timing of each track, by `track_ID`, when the init segment declares
+     * several (e.g. muxed audio and video). The fields above are the first
+     * track's.
+     */
+    readonly tracks?: ReadonlyMap<number, Mp4TrackTiming>
 }
+
+/**
+ * One track's timing defaults (see {@link Mp4InitTiming}).
+ */
+export type Mp4TrackTiming = Omit<Mp4InitTiming, 'tracks'>
 
 const CONTAINERS = new Set([
     'moov',
@@ -191,30 +203,50 @@ function findTrex(view: DataView, trackId: number | null): Box | null {
 }
 
 /**
+ * Reads the timescale, default sample duration, and edit list media time of a
+ * track, or null without a timescale.
+ */
+function readTrackTiming(view: DataView, trak: Box): Mp4TrackTiming | null {
+    const mdhd = find(view, ['mdia', 'mdhd'], trak.start, trak.end)
+    if (!mdhd) return null
+    const version = view.getUint8(mdhd.start)
+    // version/flags, then creation and modification times.
+    const timescale = view.getUint32(mdhd.start + 4 + (version === 1 ? 16 : 8))
+    if (!timescale) return null
+    const trex = findTrex(view, readTrackId(view, trak))
+    // version/flags, track_ID, default_sample_description_index
+    const defaultSampleDuration = trex ? view.getUint32(trex.start + 12) : 0
+    const elst = find(view, ['edts', 'elst'], trak.start, trak.end)
+    const editMediaTime = elst ? readEditMediaTime(view, elst) : 0
+    return { timescale, defaultSampleDuration, editMediaTime }
+}
+
+/**
  * Reads the timescale, default sample duration, and edit list media time of
- * the first track in an initialization segment. Returns null if it isn't an
- * ISO-BMFF init segment.
+ * the first track in an initialization segment, and of every track by
+ * `track_ID` when there are several. Returns null if it isn't an ISO-BMFF init
+ * segment.
  */
 export function getMp4InitTiming(init: ArrayBuffer): Mp4InitTiming | null {
     try {
         const view = new DataView(init)
-        // Read every box from the same (first) track.
-        const trak = find(view, ['moov', 'trak'])
-        if (!trak) return null
-        const mdhd = find(view, ['mdia', 'mdhd'], trak.start, trak.end)
-        if (!mdhd) return null
-        const version = view.getUint8(mdhd.start)
-        // version/flags, then creation and modification times.
-        const timescale = view.getUint32(
-            mdhd.start + 4 + (version === 1 ? 16 : 8)
-        )
-        if (!timescale) return null
-        const trex = findTrex(view, readTrackId(view, trak))
-        // version/flags, track_ID, default_sample_description_index
-        const defaultSampleDuration = trex ? view.getUint32(trex.start + 12) : 0
-        const elst = find(view, ['edts', 'elst'], trak.start, trak.end)
-        const editMediaTime = elst ? readEditMediaTime(view, elst) : 0
-        return { timescale, defaultSampleDuration, editMediaTime }
+        const moov = find(view, ['moov'])
+        if (!moov) return null
+        let first: Mp4TrackTiming | null = null
+        const tracks = new Map<number, Mp4TrackTiming>()
+        for (const trak of children(view, moov.start, moov.end)) {
+            if (trak.type !== 'trak') continue
+            const timing = readTrackTiming(view, trak)
+            // Read every field from the same (first) track.
+            if (!first) {
+                if (!timing) return null
+                first = timing
+            }
+            const trackId = readTrackId(view, trak)
+            if (timing && trackId !== null) tracks.set(trackId, timing)
+        }
+        if (!first) return null
+        return tracks.size > 1 ? { ...first, tracks } : first
     } catch {
         return null
     }
@@ -225,8 +257,12 @@ export function getMp4InitTiming(init: ArrayBuffer): Mp4InitTiming | null {
  * in a media segment, in seconds. Returns null if the data has no fragments or
  * can't be read (e.g. WebM).
  *
- * Uses the first track fragment of each `moof`; segments for MSE carry one
- * track.
+ * Each track fragment is timed with its track's timing ({@link
+ * Mp4InitTiming.tracks}, by `tfhd` track_ID). With several tracks (muxed audio
+ * and video), the range is the first track's (video, for muxed MPEG-TS
+ * transmuxed to fMP4): one clock, so consecutive segments' ranges continue
+ * each other, which the other tracks' frame boundaries don't. A segment without
+ * the first track uses the first track fragment it has.
  */
 export function getFragmentTimeRange(
     segment: ArrayBuffer,
@@ -234,26 +270,47 @@ export function getFragmentTimeRange(
 ): MediaTimeRange | null {
     try {
         const view = new DataView(segment)
-        let start = Number.POSITIVE_INFINITY
-        let end = Number.NEGATIVE_INFINITY
+        const ranges = new Map<number, [number, number]>()
         for (const moof of children(view, 0, view.byteLength)) {
             if (moof.type !== 'moof') continue
-            const traf = find(view, ['traf'], moof.start, moof.end)
-            if (!traf) continue
-            const range = readTrackFragment(view, traf, timing)
-            if (!range) continue
-            start = Math.min(start, range[0])
-            end = Math.max(end, range[1])
+            for (const traf of children(view, moof.start, moof.end)) {
+                if (traf.type !== 'traf') continue
+                const trackId = readFragmentTrackId(view, traf)
+                const trackTiming =
+                    (trackId !== null && timing.tracks?.get(trackId)) || timing
+                const range = readTrackFragment(view, traf, trackTiming)
+                if (!range) continue
+                const { editMediaTime, timescale } = trackTiming
+                const start = (range[0] - editMediaTime) / timescale
+                const end = (range[1] - editMediaTime) / timescale
+                // Without per-track timing, every fragment is the one track.
+                const key = timing.tracks ? (trackId ?? 0) : 0
+                const prior = ranges.get(key)
+                ranges.set(
+                    key,
+                    prior
+                        ? [Math.min(prior[0], start), Math.max(prior[1], end)]
+                        : [start, end]
+                )
+            }
         }
-        if (start === Number.POSITIVE_INFINITY) return null
-        const { editMediaTime, timescale } = timing
-        return {
-            start: (start - editMediaTime) / timescale,
-            end: (end - editMediaTime) / timescale,
-        }
+        if (ranges.size === 0) return null
+        const firstTrackId = timing.tracks?.keys().next().value ?? 0
+        const [start, end] =
+            ranges.get(firstTrackId) ?? ranges.values().next().value!
+        return { start, end }
     } catch {
         return null
     }
+}
+
+/**
+ * Returns a track fragment's track_ID (`tfhd`), or null without one.
+ */
+function readFragmentTrackId(view: DataView, traf: Box): number | null {
+    const tfhd = find(view, ['tfhd'], traf.start, traf.end)
+    // version/flags, then track_ID.
+    return tfhd ? view.getUint32(tfhd.start + 4) : null
 }
 
 /**

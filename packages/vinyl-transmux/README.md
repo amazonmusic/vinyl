@@ -4,8 +4,13 @@
 [![npm](https://img.shields.io/npm/v/@amazon/vinyl-transmux.svg)](https://www.npmjs.com/package/@amazon/vinyl-transmux)
 [![size](https://img.shields.io/bundlejs/size/@amazon/vinyl-transmux.svg?label=size)](https://bundlejs.com/?q=@amazon/vinyl-transmux)
 
-Converts MPEG-TS and raw ADTS segments into fragmented MP4 (fMP4) for playback
-via Media Source Extensions. Zero external dependencies.
+Converts MPEG-TS and raw ADTS (HLS packed audio) segments into fragmented MP4
+(fMP4) for playback via Media Source Extensions. The transmuxer runs in
+WebAssembly, compiled from Rust; the package has no other dependencies.
+
+It also reads what an MSE `video/mp2t` SourceBuffer needs to take MPEG-TS as-is,
+where the platform supports it: a segment's initialization data and its time
+range.
 
 ## Install
 
@@ -13,37 +18,12 @@ via Media Source Extensions. Zero external dependencies.
 npm install @amazon/vinyl-transmux
 ```
 
-## Architecture
+## Requirements
 
-The package is split into three layers:
-
-```
-┌─────────────────────────────────────────────┐
-│  transmux      Stateful transmuxer          │
-│                (createTransmuxer)           │
-├─────────────────────────────────────────────┤
-│  sampleEntry   Codec-specific MP4 boxes     │
-│                (mp4a/esds, avc1/avcC)       │
-├──────────────────┬──────────────────────────┤
-│  mp4             │  mpegts / adts           │
-│  Generic fMP4    │  Demux + parse           │
-│  box writer      │                          │
-└──────────────────┴──────────────────────────┘
-```
-
-- **mp4** — Generic ISO BMFF box writer. Produces `ftyp`, `moov`, `moof`,
-  `mdat`, and all structural sub-boxes. No codec knowledge. Configurable via
-  options with sensible defaults.
-- **mpegts** — MPEG Transport Stream demuxer. Parses PAT/PMT, reassembles PES
-  packets, extracts PTS timestamps.
-- **adts** — Audio Data Transport Stream parser. Extracts AAC frame boundaries,
-  sample rates, and channel configuration.
-- **sampleEntry** — Codec-specific MP4 sample entry builders. Produces `mp4a` +
-  `esds` for AAC and `avc1` + `avcC` for H.264. This is the only layer with
-  codec knowledge.
-- **transmux** — Stateful orchestrator. Detects the input format (MPEG-TS or raw
-  ADTS), demuxes, parses codec configuration, builds the fMP4 init and media
-  segments.
+Transmuxing needs WebAssembly (the 1.0 feature set only, so any engine with
+WebAssembly runs it). Without it, `transmux()` rejects. The module (about 59 KB,
+18 KB gzipped) is embedded in the package, so there's nothing to host.
+`getMpegTsInitSegment` and `getMpegTsTimeRange` are plain JavaScript.
 
 ## Usage
 
@@ -52,90 +32,86 @@ import { createTransmuxer } from '@amazon/vinyl-transmux'
 
 const transmuxer = createTransmuxer()
 
-// For each HLS segment (ArrayBuffer of MPEG-TS or ADTS data):
-const result = transmuxer.transmux(segmentData)
+// For each segment of a stream (an ArrayBuffer of MPEG-TS or ADTS), in order:
+const result = await transmuxer.transmux(segmentData)
 
-// result.initSegment — ftyp + moov (always returned, cached after first call)
-// result.mediaSegment — moof + mdat
-// result.duration — segment duration in seconds
+// result.initSegment — ftyp + moov, the same ArrayBuffer for every segment
+// result.mediaSegment — a moof + mdat per track, video first
+// result.duration — the segment's duration in seconds
+// result.codecs — e.g. ['avc1.4d401f', 'mp4a.40.2'], video first
+
+// Optionally, when done with the stream:
+transmuxer.dispose()
 ```
 
-The transmuxer is stateful — call `transmux()` for each segment in order. It
-tracks decode timestamps, sequence numbers, and codec configuration across
-calls. The init segment is generated on the first call and cached for subsequent
-calls.
+The transmuxer is stateful: create one per stream and call `transmux()` for its
+segments in order (a seek may skip segments). Muxed MPEG-TS becomes one init
+segment declaring every track, for one SourceBuffer whose MIME type lists every
+codec (`video/mp4; codecs="avc1.4d401f,mp4a.40.2"`). To output only some of a
+stream's tracks, e.g. for a video SourceBuffer when the audio comes from
+elsewhere, pass them: `createTransmuxer({ tracks: ['video'] })`.
 
-## Supported Formats
+The first segment with codec configuration fixes the stream's tracks: a track
+type that only appears in a later segment is dropped, since the init segment
+declaring the tracks has already been handed out.
 
-| Input              | Output                          | Status |
-| ------------------ | ------------------------------- | ------ |
-| ADTS AAC           | fMP4 audio (`mp4a`)             | yes    |
-| MPEG-TS with AAC   | fMP4 audio (`mp4a`)             | yes    |
-| MPEG-TS with H.264 | fMP4 video (`avc1`)             | yes    |
-| MPEG-TS muxed      | fMP4 video + audio (multi-trak) | yes    |
+The WebAssembly module is compiled on the first `transmux()` and shared by every
+transmuxer. `preloadTransmuxer()` compiles it ahead of time.
 
-## MP4 Box Writer
+### Timestamps
 
-The `mp4` module is a general-purpose fMP4 box writer, usable independently of
-the transmuxer:
+Media segments are timestamped from the input, so they keep the stream's own
+timeline across seeks and discontinuities:
+
+- Video decode times, durations and composition offsets come from each access
+  unit's PES PTS and DTS (90 kHz). Access units sharing a PES packet are spaced
+  by the stream's frame duration.
+- Audio in MPEG-TS starts at its PES PTS, in a sample-rate timescale.
+- Raw ADTS starts at its ID3 `com.apple.streaming.transportStreamTimestamp` when
+  it has one, else where the previous segment ended (0 for the first).
+- 33-bit PTS rollover is unwrapped, so time keeps increasing.
+
+### Appending MPEG-TS as-is
 
 ```typescript
 import {
-    box,
-    fullBox,
-    ftyp,
-    moov,
-    audioTrak,
-    videoTrak,
-    moof,
-    mdat,
-    patchDataOffset,
+    getMpegTsInitSegment,
+    getMpegTsTimeRange,
 } from '@amazon/vinyl-transmux'
 
-const ftypBox = ftyp({
-    majorBrand: 'dash',
-    compatibleBrands: ['iso6', 'mp41'],
-})
-
-const moovBox = moov(
-    audioTrak({
-        trackId: 1,
-        sampleRate: 44100,
-        channelCount: 2,
-        sampleEntry: myAudioSampleEntry,
-    }),
-    videoTrak({
-        trackId: 2,
-        width: 1920,
-        height: 1080,
-        sampleEntry: myVideoSampleEntry,
-    })
-)
-
-const moofBox = moof({
-    sequenceNumber: 1,
-    trackId: 1,
-    baseDecodeTime: 0,
-    samples: [
-        { duration: 1024, size: 400 },
-        { duration: 1024, size: 380 },
-    ],
-})
-patchDataOffset(moofBox, moofBox.byteLength)
-const mdatBox = mdat(rawMediaData)
+// The segment's first PAT and PMT packets, a valid transport stream on their own.
+const init = getMpegTsInitSegment(segmentData)
+// { start, end } in seconds of the segment's PES timestamps.
+const range = getMpegTsTimeRange(segmentData)
 ```
 
-## ID3 Tags
+## Supported formats
 
-Leading ID3v2 tags (common in HLS for timed metadata) are automatically skipped
-before format detection.
+| Input                    | Output                          |
+| ------------------------ | ------------------------------- |
+| ADTS AAC (packed audio)  | fMP4 audio (`mp4a`)             |
+| MPEG-TS with AAC         | fMP4 audio (`mp4a`)             |
+| MPEG-TS with H.264       | fMP4 video (`avc1`)             |
+| MPEG-TS with H.264 + AAC | fMP4 video + audio (two tracks) |
 
-## H.264 SPS Parsing
+Leading ID3v2 tags are skipped. The H.264 SPS parser handles Baseline, Main and
+High profiles (chroma format, scaling matrices), emulation prevention and frame
+cropping. Encrypted segments must be decrypted first.
 
-The transmuxer includes a minimal H.264 SPS parser that extracts resolution and
-profile information from Sequence Parameter Set NAL units. It supports Baseline,
-Main, and High profiles including the chroma format and scaling matrix
-extensions.
+## Building the WebAssembly
+
+The Rust sources are in [`rust/`](./rust). The compiled module is committed, as
+`src/wasm/transmuxWasmBinary.ts`, so building, testing and linting the package
+don't need Rust. After changing the Rust sources:
+
+```shell
+rustup target add wasm32v1-none   # once
+npm run wasm:build                # builds rust/ and regenerates the module
+npm run test:rust                 # the Rust unit tests
+```
+
+`wasm32v1-none` restricts the module to WebAssembly 1.0, for older browsers and
+TVs.
 
 ## License
 

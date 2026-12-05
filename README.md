@@ -64,8 +64,10 @@ browsers, or Safari macOS), and PlayReady (Edge).
 
 Amazon Vinyl supports Dash and HLS streaming via MSE on all browsers listed
 above. DASH plays the ISO-BMFF (MP4/fMP4) and WebM containers. HLS plays fMP4
-and MPEG-TS (transmuxed to fMP4 on the fly). Native HLS with FairPlay DRM is
-supported on Safari and iOS.
+and MPEG-TS: MPEG-TS is appended as is where the platform's MSE supports it
+(e.g. Chromium), and otherwise transmuxed to fMP4 on the fly by a WebAssembly
+transmuxer (Chrome 57+, Firefox 52+, Safari 11+). Native HLS with FairPlay DRM
+is supported on Safari and iOS.
 
 # Extensibility
 

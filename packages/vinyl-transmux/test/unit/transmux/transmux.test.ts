@@ -3,527 +3,360 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { createTransmuxer } from '@amazon/vinyl-transmux'
+import {
+    createTransmuxer,
+    getMpegTsTimeRange,
+    getTransmuxWasmInstance,
+    preloadTransmuxer,
+    resetTransmuxWasm,
+    type TransmuxWasmInstance,
+} from '@amazon/vinyl-transmux'
+import { decodeBipbopTsSegment } from '../testUtil/bipbopTsFixture'
+import { buildMinimalTsSegment } from '../testUtil/buildTsSegment'
+import { buildHighProfileTsSegment } from '../testUtil/highProfileTsFixture'
+import {
+    buildKnownLengthPesTsSegment,
+    buildMultiPesTsSegment,
+} from '../testUtil/knownLengthPesFixture'
+import {
+    buildPocType1TsSegment,
+    buildScalingMatrixChroma1TsSegment,
+    buildScalingMatrixTsSegment,
+} from '../testUtil/spsVariantFixtures'
+import {
+    findBoxes,
+    readBoxes,
+    readFragments,
+    toArrayBuffer,
+    u32,
+} from '../testUtil/mp4Reader'
+import { buildAdtsFrame, concatArrays } from '../testUtil/tsPacketBuilder'
 
 describe('createTransmuxer', () => {
-    /**
-     * Builds a minimal ADTS frame.
-     */
-    function adtsFrame(payloadSize: number): Uint8Array {
-        const frameLength = 7 + payloadSize
-        const frame = new Uint8Array(frameLength)
-        frame[0] = 0xff
-        frame[1] = 0xf1 // sync + no CRC
-        // AAC-LC (profile=1), 44100 (SFI=4), stereo (CC=2)
-        frame[2] = (1 << 6) | (4 << 2) | 0
-        frame[3] = (2 << 6) | ((frameLength >> 11) & 0x03)
-        frame[4] = (frameLength >> 3) & 0xff
-        frame[5] = ((frameLength & 0x07) << 5) | 0x1f
-        frame[6] = 0xfc
-        for (let i = 7; i < frameLength; i++) frame[i] = 0xab
-        return frame
-    }
-
-    function concatFrames(...frames: Uint8Array[]): Uint8Array {
-        let total = 0
-        for (const f of frames) total += f.byteLength
-        const result = new Uint8Array(total)
-        let offset = 0
-        for (const f of frames) {
-            result.set(f, offset)
-            offset += f.byteLength
-        }
-        return result
-    }
-
-    function readBoxType(data: Uint8Array, offset: number): string {
-        return String.fromCharCode(
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7]
+    function adts(...payloadSizes: number[]): ArrayBuffer {
+        return toArrayBuffer(
+            concatArrays(...payloadSizes.map((size) => buildAdtsFrame(size)))
         )
     }
 
-    function readBoxSize(data: Uint8Array, offset: number): number {
-        return (
-            ((data[offset] << 24) |
-                (data[offset + 1] << 16) |
-                (data[offset + 2] << 8) |
-                data[offset + 3]) >>>
-            0
+    function bipbop(): ArrayBuffer {
+        return toArrayBuffer(decodeBipbopTsSegment())
+    }
+
+    function boxTypes(data: ArrayBuffer): string[] {
+        return readBoxes(new Uint8Array(data)).map((box) => box.type)
+    }
+
+    /** An ID3v2.4 tag with the HLS packed audio timestamp. */
+    function id3Timestamp(pts: number): Uint8Array {
+        const owner = 'com.apple.streaming.transportStreamTimestamp\0'
+        const body = new Uint8Array(owner.length + 8)
+        for (let i = 0; i < owner.length; i++) body[i] = owner.charCodeAt(i)
+        new DataView(body.buffer).setBigUint64(owner.length, BigInt(pts))
+        const frame = concatArrays(
+            new Uint8Array([
+                0x50,
+                0x52,
+                0x49,
+                0x56,
+                0,
+                0,
+                0,
+                body.length,
+                0,
+                0,
+            ]),
+            body
+        )
+        return concatArrays(
+            new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, frame.length]),
+            frame
         )
     }
 
-    function toArrayBuffer(data: Uint8Array): ArrayBuffer {
-        return data.buffer.slice(
-            data.byteOffset,
-            data.byteOffset + data.byteLength
-        ) as ArrayBuffer
-    }
-
-    describe('ADTS transmuxing', () => {
-        it('produces an init segment on first call', () => {
-            const transmuxer = createTransmuxer()
-            const segment = concatFrames(adtsFrame(100), adtsFrame(100))
-            const result = transmuxer.transmux(segment.buffer)
-
-            expect(result.initSegment).not.toBeNull()
-            const init = new Uint8Array(result.initSegment)
-            expect(readBoxType(init, 0)).toBe('ftyp')
-            // moov follows ftyp
-            const ftypSize = readBoxSize(init, 0)
-            expect(readBoxType(init, ftypSize)).toBe('moov')
+    describe('ADTS', () => {
+        it('produces an init segment and a moof + mdat media segment', async () => {
+            const result = await createTransmuxer().transmux(adts(100, 100))
+            expect(boxTypes(result.initSegment)).toEqual(['ftyp', 'moov'])
+            expect(boxTypes(result.mediaSegment)).toEqual(['moof', 'mdat'])
+            expect(result.codecs).toEqual(['mp4a.40.2'])
+            expect(
+                u32(
+                    findBoxes(new Uint8Array(result.initSegment), 'mdhd')[0]
+                        .body,
+                    12
+                )
+            ).toBe(44100)
         })
 
-        it('produces a media segment with moof + mdat', () => {
+        it('returns the same init segment for later segments', async () => {
             const transmuxer = createTransmuxer()
-            const segment = concatFrames(adtsFrame(100), adtsFrame(100))
-            const result = transmuxer.transmux(segment.buffer)
-
-            const media = new Uint8Array(result.mediaSegment)
-            expect(readBoxType(media, 0)).toBe('moof')
-            const moofSize = readBoxSize(media, 0)
-            expect(readBoxType(media, moofSize)).toBe('mdat')
+            const first = await transmuxer.transmux(adts(100))
+            const second = await transmuxer.transmux(adts(100))
+            expect(second.initSegment).toBe(first.initSegment)
+            expect(second.codecs).toBe(first.codecs)
         })
 
-        it('returns cached initSegment on subsequent calls', () => {
+        it('reports duration in seconds', async () => {
+            const result = await createTransmuxer().transmux(
+                adts(...Array.from({ length: 10 }, () => 100))
+            )
+            expect(result.duration).toBeCloseTo((10 * 1024) / 44100, 9)
+        })
+
+        it('continues timestamps across segments without ID3 timestamps', async () => {
             const transmuxer = createTransmuxer()
-            const segment = concatFrames(adtsFrame(100))
-
-            const first = transmuxer.transmux(segment.buffer)
-            expect(first.initSegment).not.toBeNull()
-
-            const second = transmuxer.transmux(segment.buffer)
-            expect(new Uint8Array(second.initSegment)).toEqual(
-                new Uint8Array(first.initSegment)
+            const first = await transmuxer.transmux(adts(100, 100))
+            const second = await transmuxer.transmux(adts(100))
+            expect(readFragments(first.mediaSegment)[0].baseDecodeTime).toBe(0)
+            expect(readFragments(second.mediaSegment)[0].baseDecodeTime).toBe(
+                2048
             )
         })
 
-        it('reports duration in seconds', () => {
-            const transmuxer = createTransmuxer()
-            // 10 frames at 44100 Hz, 1024 samples/frame
-            const frames = Array.from({ length: 10 }, () => adtsFrame(100))
-            const segment = concatFrames(...frames)
-            const result = transmuxer.transmux(segment.buffer)
-
-            const expectedDuration = (10 * 1024) / 44100
-            expect(result.duration).toBeCloseTo(expectedDuration, 3)
-        })
-
-        it('increments sequence numbers across calls', () => {
-            const transmuxer = createTransmuxer()
-            const segment = concatFrames(adtsFrame(100))
-
-            const r1 = transmuxer.transmux(segment.buffer)
-            const r2 = transmuxer.transmux(segment.buffer)
-
-            // Both should produce valid media segments
-            expect(new Uint8Array(r1.mediaSegment).length).toBeGreaterThan(0)
-            expect(new Uint8Array(r2.mediaSegment).length).toBeGreaterThan(0)
-        })
-
-        it('throws on unsupported format', () => {
-            const transmuxer = createTransmuxer()
-            const data = new Uint8Array([0x00, 0x00, 0x00, 0x00])
-            expect(() => transmuxer.transmux(data.buffer)).toThrowError(
-                /Unsupported segment format/
+        it('timestamps packed audio from its ID3 PRIV timestamp', async () => {
+            const data = concatArrays(
+                id3Timestamp(900_000),
+                new Uint8Array(adts(100))
+            )
+            const result = await createTransmuxer().transmux(
+                toArrayBuffer(data)
+            )
+            // 10 s at 44.1 kHz
+            expect(readFragments(result.mediaSegment)[0].baseDecodeTime).toBe(
+                441_000
             )
         })
 
-        it('throws on empty ADTS data', () => {
-            const transmuxer = createTransmuxer()
-            // Valid sync word but truncated
-            const data = new Uint8Array([
-                0xff, 0xf1, 0x00, 0x00, 0x00, 0x00, 0x00,
+        it('skips leading ID3 tags without a timestamp', async () => {
+            const id3 = new Uint8Array([
+                0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0,
             ])
-            // Frame length will be 0 which is < headerSize, so no frames parsed
-            expect(() => transmuxer.transmux(data.buffer)).toThrowError(
-                /No ADTS frames/
-            )
-        })
-    })
-
-    describe('MPEG-TS transmuxing', () => {
-        it('produces init and media segments from synthetic TS', async () => {
-            const { buildMinimalTsSegment } =
-                await import('../testUtil/buildTsSegment')
-            const transmuxer = createTransmuxer()
-            const tsData = buildMinimalTsSegment()
-            const result = transmuxer.transmux(tsData.buffer)
-
-            expect(result.initSegment).not.toBeNull()
-            const init = new Uint8Array(result.initSegment)
-            expect(readBoxType(init, 0)).toBe('ftyp')
-
-            const media = new Uint8Array(result.mediaSegment)
-            expect(readBoxType(media, 0)).toBe('moof')
-            expect(result.duration).toBeGreaterThan(0)
-        })
-
-        it('returns cached initSegment on subsequent TS segments', async () => {
-            const { buildMinimalTsSegment } =
-                await import('../testUtil/buildTsSegment')
-            const transmuxer = createTransmuxer()
-            const tsData = buildMinimalTsSegment()
-
-            const first = transmuxer.transmux(tsData.buffer)
-            expect(first.initSegment).not.toBeNull()
-
-            const second = transmuxer.transmux(tsData.buffer)
-            expect(new Uint8Array(second.initSegment)).toEqual(
-                new Uint8Array(first.initSegment)
-            )
-        })
-    })
-
-    describe('real MPEG-TS transmuxing (bipbop H.264+AAC)', () => {
-        it('produces ftyp+moov init segment with video and audio tracks', async () => {
-            const { decodeBipbopTsSegment } =
-                await import('../testUtil/bipbopTsFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = decodeBipbopTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-
-            expect(result.initSegment).not.toBeNull()
-            const init = new Uint8Array(result.initSegment)
-            expect(readBoxType(init, 0)).toBe('ftyp')
-            const ftypSize = readBoxSize(init, 0)
-            expect(readBoxType(init, ftypSize)).toBe('moov')
-        })
-
-        it('produces moof+mdat media segment', async () => {
-            const { decodeBipbopTsSegment } =
-                await import('../testUtil/bipbopTsFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = decodeBipbopTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-
-            const media = new Uint8Array(result.mediaSegment)
-            expect(readBoxType(media, 0)).toBe('moof')
-            const moofSize = readBoxSize(media, 0)
-            expect(readBoxType(media, moofSize)).toBe('mdat')
-        })
-
-        it('reports positive duration', async () => {
-            const { decodeBipbopTsSegment } =
-                await import('../testUtil/bipbopTsFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = decodeBipbopTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
+            const result = await createTransmuxer().transmux(
+                toArrayBuffer(concatArrays(id3, new Uint8Array(adts(100))))
             )
             expect(result.duration).toBeGreaterThan(0)
         })
 
-        it('returns cached initSegment on second call', async () => {
-            const { decodeBipbopTsSegment } =
-                await import('../testUtil/bipbopTsFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = decodeBipbopTsSegment()
-            const buf = tsData.buffer.slice(
-                tsData.byteOffset,
-                tsData.byteOffset + tsData.byteLength
-            )
+        it('rejects an unsupported format', async () => {
+            await expectAsync(
+                createTransmuxer().transmux(new ArrayBuffer(4))
+            ).toBeRejectedWithError(/Unsupported segment format/)
+        })
 
-            const first = transmuxer.transmux(buf)
-            expect(first.initSegment).not.toBeNull()
-
-            const second = transmuxer.transmux(buf)
-            expect(new Uint8Array(second.initSegment)).toEqual(
-                new Uint8Array(first.initSegment)
-            )
+        it('rejects ADTS without frames', async () => {
+            await expectAsync(
+                createTransmuxer().transmux(
+                    new Uint8Array([0xff, 0xf1, 0, 0, 0, 0, 0]).buffer
+                )
+            ).toBeRejectedWithError(/No ADTS frames/)
         })
     })
 
-    describe('single-track transmuxing of muxed TS', () => {
-        /** Counts the boxes of a type anywhere in the data. */
-        function countBoxes(data: ArrayBuffer, type: string): number {
-            const bytes = new Uint8Array(data)
-            let count = 0
-            for (let i = 4; i + 4 <= bytes.length; i++) {
-                if (readBoxType(bytes, i - 4) === type) count++
-            }
-            return count
-        }
+    describe('MPEG-TS', () => {
+        it('transmuxes synthetic audio TS', async () => {
+            const result = await createTransmuxer().transmux(
+                toArrayBuffer(buildMinimalTsSegment())
+            )
+            expect(boxTypes(result.initSegment)).toEqual(['ftyp', 'moov'])
+            expect(boxTypes(result.mediaSegment)).toEqual(['moof', 'mdat'])
+            expect(result.duration).toBeGreaterThan(0)
+        })
 
-        async function bipbop(): Promise<ArrayBuffer> {
-            const { decodeBipbopTsSegment } =
-                await import('../testUtil/bipbopTsFixture')
-            return toArrayBuffer(decodeBipbopTsSegment())
-        }
-
-        it('reports the codecs of every track by default', async () => {
-            const result = createTransmuxer().transmux(await bipbop())
+        it('muxes bipbop video and audio into one init and media segment', async () => {
+            const result = await createTransmuxer().transmux(bipbop())
             expect(result.codecs.length).toBe(2)
             expect(result.codecs[0]).toMatch(/^avc1\.[0-9a-f]{6}$/)
             expect(result.codecs[1]).toBe('mp4a.40.2')
-            expect(countBoxes(result.initSegment, 'trak')).toBe(2)
-            expect(countBoxes(result.mediaSegment, 'moof')).toBe(2)
-        })
-
-        it('transmuxes only the video track', async () => {
-            const result = createTransmuxer({ track: 'video' }).transmux(
-                await bipbop()
-            )
-            expect(result.codecs.length).toBe(1)
-            expect(result.codecs[0]).toMatch(/^avc1\./)
-            expect(countBoxes(result.initSegment, 'trak')).toBe(1)
-            expect(countBoxes(result.initSegment, 'avc1')).toBe(1)
-            expect(countBoxes(result.initSegment, 'mp4a')).toBe(0)
-            expect(countBoxes(result.mediaSegment, 'moof')).toBe(1)
-        })
-
-        it('transmuxes only the audio track', async () => {
-            const result = createTransmuxer({ track: 'audio' }).transmux(
-                await bipbop()
-            )
-            expect(result.codecs).toEqual(['mp4a.40.2'])
-            expect(countBoxes(result.initSegment, 'trak')).toBe(1)
-            expect(countBoxes(result.initSegment, 'avc1')).toBe(0)
-            expect(countBoxes(result.initSegment, 'mp4a')).toBe(1)
-            expect(countBoxes(result.mediaSegment, 'moof')).toBe(1)
-        })
-
-        it('reports ADTS codecs, and rejects a video track from ADTS', () => {
-            const segment = toArrayBuffer(
-                concatFrames(adtsFrame(100), adtsFrame(100))
-            )
-            expect(createTransmuxer().transmux(segment).codecs).toEqual([
-                'mp4a.40.2',
-            ])
-            expect(() =>
-                createTransmuxer({ track: 'video' }).transmux(segment)
-            ).toThrowError(/no video track/)
-        })
-    })
-
-    describe('H.264 High profile transmuxing', () => {
-        it('parses High profile SPS and produces init segment', async () => {
-            const { buildHighProfileTsSegment } =
-                await import('../testUtil/highProfileTsFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = buildHighProfileTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-            expect(result.initSegment).not.toBeNull()
             const init = new Uint8Array(result.initSegment)
-            expect(readBoxType(init, 0)).toBe('ftyp')
-        })
-    })
-
-    describe('video-only TS transmuxing', () => {
-        it('produces videoMoov when no audio stream present', async () => {
-            const { buildHighProfileTsSegment } =
-                await import('../testUtil/highProfileTsFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = buildHighProfileTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-            // Video-only: init segment should contain videoMoov (not avMoov)
-            expect(result.initSegment).not.toBeNull()
-            expect(result.mediaSegment.byteLength).toBeGreaterThan(0)
-        })
-    })
-
-    describe('known-length PES transmuxing', () => {
-        it('handles PES packets with non-zero packet length', async () => {
-            const { buildKnownLengthPesTsSegment } =
-                await import('../testUtil/knownLengthPesFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = buildKnownLengthPesTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-            expect(result.initSegment).not.toBeNull()
-            expect(result.mediaSegment.byteLength).toBeGreaterThan(0)
-        })
-    })
-
-    describe('multi-PES unbounded transmuxing', () => {
-        it('handles two unbounded PES packets in the same stream', async () => {
-            const { buildMultiPesTsSegment } =
-                await import('../testUtil/knownLengthPesFixture')
-            const transmuxer = createTransmuxer()
-            const tsData = buildMultiPesTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-            expect(result.initSegment).not.toBeNull()
-            expect(result.mediaSegment.byteLength).toBeGreaterThan(0)
-            expect(result.duration).toBeGreaterThan(0)
-        })
-    })
-
-    describe('SPS parser branches', () => {
-        it('parses High profile SPS with scaling matrix and chroma=3', async () => {
-            const { buildScalingMatrixTsSegment } =
-                await import('../testUtil/spsVariantFixtures')
-            const transmuxer = createTransmuxer()
-            const tsData = buildScalingMatrixTsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-            expect(result.initSegment).not.toBeNull()
-        })
-
-        it('parses High profile SPS with scaling matrix and chroma=1', async () => {
-            const { buildScalingMatrixChroma1TsSegment } =
-                await import('../testUtil/spsVariantFixtures')
-            const transmuxer = createTransmuxer()
-            const tsData = buildScalingMatrixChroma1TsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-            expect(result.initSegment).not.toBeNull()
-        })
-
-        it('parses SPS with pic_order_cnt_type=1', async () => {
-            const { buildPocType1TsSegment } =
-                await import('../testUtil/spsVariantFixtures')
-            const transmuxer = createTransmuxer()
-            const tsData = buildPocType1TsSegment()
-            const result = transmuxer.transmux(
-                tsData.buffer.slice(
-                    tsData.byteOffset,
-                    tsData.byteOffset + tsData.byteLength
-                )
-            )
-            expect(result.initSegment).not.toBeNull()
-        })
-    })
-
-    describe('when a track type only appears after the first segment', () => {
-        /**
-         * Collects the `track_ID` of every box of the given type, descending
-         * into container boxes.
-         */
-        function collectTrackIds(
-            data: Uint8Array,
-            boxType: 'tkhd' | 'tfhd',
-            start = 0,
-            end = data.length,
-            out: number[] = []
-        ): number[] {
-            const containers = [
-                'moov',
-                'trak',
-                'mdia',
-                'minf',
-                'stbl',
+            expect(findBoxes(init, 'trak').length).toBe(2)
+            expect(findBoxes(init, 'mvex').length).toBe(1)
+            expect(findBoxes(init, 'trex').length).toBe(2)
+            expect(boxTypes(result.mediaSegment)).toEqual([
                 'moof',
-                'traf',
-            ]
-            let pos = start
-            while (pos + 8 <= end) {
-                const boxSize = readBoxSize(data, pos)
-                if (boxSize < 8) break
-                const type = readBoxType(data, pos)
-                if (type === boxType) {
-                    // Both boxes are full boxes; tkhd version 0 precedes
-                    // track_ID with creation and modification times.
-                    const idPos = boxType === 'tkhd' ? pos + 20 : pos + 12
-                    out.push(readBoxSize(data, idPos))
-                }
-                if (containers.includes(type))
-                    collectTrackIds(data, boxType, pos + 8, pos + boxSize, out)
-                pos += boxSize
-            }
-            return out
-        }
+                'mdat',
+                'moof',
+                'mdat',
+            ])
+            const fragments = readFragments(result.mediaSegment)
+            expect(fragments.map((f) => f.trackId)).toEqual([1, 2])
+            expect(result.duration).toBeGreaterThan(0)
+        })
 
-        it('only references tracks the cached init segment declares', async () => {
-            const { buildMinimalTsSegment } =
-                await import('../testUtil/buildTsSegment')
-            const { decodeBipbopTsSegment } =
-                await import('../testUtil/bipbopTsFixture')
-            const transmuxer = createTransmuxer()
-
-            // An audio-only segment fixes the init segment to one audio track.
-            const audioOnly = buildMinimalTsSegment()
-            const first = transmuxer.transmux(toArrayBuffer(audioOnly))
-            const declared = collectTrackIds(
-                new Uint8Array(first.initSegment),
-                'tkhd'
-            )
-            expect(declared).toEqual([1])
+        it('keeps only the requested tracks', async () => {
+            const video = await createTransmuxer({
+                tracks: ['video'],
+            }).transmux(bipbop())
+            expect(video.codecs.length).toBe(1)
+            expect(video.codecs[0]).toMatch(/^avc1\./)
             expect(
-                collectTrackIds(new Uint8Array(first.mediaSegment), 'tfhd')
+                findBoxes(new Uint8Array(video.initSegment), 'trak').length
+            ).toBe(1)
+            expect(
+                readFragments(video.mediaSegment).map((f) => f.trackId)
             ).toEqual([1])
 
-            // A later segment also carries video, which the init segment has no
-            // track for. Its samples must not be muxed onto the audio track,
-            // and the audio must not move to an undeclared track.
-            const audioVideo = decodeBipbopTsSegment()
-            const second = transmuxer.transmux(toArrayBuffer(audioVideo))
+            const audio = await createTransmuxer({
+                tracks: ['audio'],
+            }).transmux(bipbop())
+            expect(audio.codecs).toEqual(['mp4a.40.2'])
             expect(
-                collectTrackIds(new Uint8Array(second.initSegment), 'tkhd')
-            ).toEqual(declared)
+                findBoxes(new Uint8Array(audio.initSegment), 'trak').length
+            ).toBe(1)
+            expect(readFragments(audio.mediaSegment).length).toBe(1)
+        })
+
+        it("timestamps video from the segment's PTS", async () => {
+            const data = bipbop()
+            const range = getMpegTsTimeRange(data)!
+            const result = await createTransmuxer().transmux(data)
+            const [video] = readFragments(result.mediaSegment)
+            // Baseline profile: no B-frames, so the first DTS is the first PTS.
+            expect(video.baseDecodeTime / 90000).toBeCloseTo(range.start, 6)
+        })
+
+        it('parses High profile, scaling matrix and POC type 1 SPSs', async () => {
+            for (const build of [
+                buildHighProfileTsSegment,
+                buildScalingMatrixTsSegment,
+                buildScalingMatrixChroma1TsSegment,
+                buildPocType1TsSegment,
+            ]) {
+                const result = await createTransmuxer().transmux(
+                    toArrayBuffer(build())
+                )
+                expect(result.codecs[0]).toMatch(/^avc1\./)
+                expect(result.mediaSegment.byteLength).toBeGreaterThan(0)
+            }
+            const tkhd = findBoxes(
+                new Uint8Array(
+                    (
+                        await createTransmuxer().transmux(
+                            toArrayBuffer(buildScalingMatrixTsSegment())
+                        )
+                    ).initSegment
+                ),
+                'tkhd'
+            )[0].body
+            expect([u32(tkhd, 76) >>> 16, u32(tkhd, 80) >>> 16]).toEqual([
+                128, 128,
+            ])
+        })
+
+        it('handles known-length and consecutive unbounded PES packets', async () => {
+            for (const build of [
+                buildKnownLengthPesTsSegment,
+                buildMultiPesTsSegment,
+            ]) {
+                const result = await createTransmuxer().transmux(
+                    toArrayBuffer(build())
+                )
+                expect(result.mediaSegment.byteLength).toBeGreaterThan(0)
+                expect(result.duration).toBeGreaterThan(0)
+            }
+        })
+
+        it('only references tracks the init segment declares', async () => {
+            const transmuxer = createTransmuxer()
+            // An audio-only segment fixes the init segment to one audio track.
+            const first = await transmuxer.transmux(
+                toArrayBuffer(buildMinimalTsSegment())
+            )
             expect(
-                collectTrackIds(new Uint8Array(second.mediaSegment), 'tfhd')
+                findBoxes(new Uint8Array(first.initSegment), 'trak').length
+            ).toBe(1)
+            // A later segment's video has no track; it's dropped.
+            const second = await transmuxer.transmux(bipbop())
+            expect(second.initSegment).toBe(first.initSegment)
+            expect(
+                readFragments(second.mediaSegment).map((f) => f.trackId)
             ).toEqual([1])
         })
     })
 
-    describe('ID3 tag skipping', () => {
-        it('skips leading ID3v2 tags before ADTS data', () => {
+    describe('WebAssembly', () => {
+        afterEach(() => resetTransmuxWasm())
+
+        it('preloads the module', async () => {
+            await expectAsync(preloadTransmuxer()).toBeResolved()
+        })
+
+        it('rejects without WebAssembly support', async () => {
+            resetTransmuxWasm()
+            const wasm = globalThis.WebAssembly
+            Object.defineProperty(globalThis, 'WebAssembly', {
+                value: undefined,
+                configurable: true,
+                writable: true,
+            })
+            try {
+                await expectAsync(
+                    createTransmuxer().transmux(adts(100))
+                ).toBeRejectedWithError(/requires WebAssembly/)
+            } finally {
+                Object.defineProperty(globalThis, 'WebAssembly', {
+                    value: wasm,
+                    configurable: true,
+                    writable: true,
+                })
+            }
+        })
+
+        it('starts the stream over on a new instance after a trap', async () => {
             const transmuxer = createTransmuxer()
-            const frame = adtsFrame(100)
+            const first = await transmuxer.transmux(adts(100))
+            const instance = (await getTransmuxWasmInstance()) as {
+                exports: TransmuxWasmInstance['exports']
+            }
+            instance.exports = {
+                ...instance.exports,
+                transmux: () => {
+                    throw new WebAssembly.RuntimeError('unreachable')
+                },
+            }
+            await expectAsync(
+                transmuxer.transmux(adts(100))
+            ).toBeRejectedWithError(WebAssembly.RuntimeError)
+            expect(await getTransmuxWasmInstance()).not.toBe(instance)
 
-            // Build a minimal ID3v2 tag (10-byte header + 4 bytes content)
-            const id3 = new Uint8Array(14)
-            id3[0] = 0x49 // 'I'
-            id3[1] = 0x44 // 'D'
-            id3[2] = 0x33 // '3'
-            id3[3] = 0x04 // version
-            id3[4] = 0x00
-            id3[5] = 0x00 // flags
-            // Size: 4 bytes (synchsafe)
-            id3[6] = 0x00
-            id3[7] = 0x00
-            id3[8] = 0x00
-            id3[9] = 0x04
+            const next = await transmuxer.transmux(adts(100))
+            expect(next.initSegment).not.toBe(first.initSegment)
+            expect(new Uint8Array(next.initSegment)).toEqual(
+                new Uint8Array(first.initSegment)
+            )
+            expect(readFragments(next.mediaSegment)[0].baseDecodeTime).toBe(0)
+        })
 
-            const data = new Uint8Array(id3.length + frame.length)
-            data.set(id3)
-            data.set(frame, id3.length)
+        it("doesn't free its state on an instance that trapped", async () => {
+            const other = createTransmuxer()
+            await other.transmux(adts(100))
+            const transmuxer = createTransmuxer()
+            await transmuxer.transmux(adts(100))
+            const instance = (await getTransmuxWasmInstance()) as {
+                exports: TransmuxWasmInstance['exports']
+            }
+            const free = jasmine.createSpy('transmuxer_free')
+            instance.exports = {
+                ...instance.exports,
+                transmux: () => {
+                    throw new WebAssembly.RuntimeError('unreachable')
+                },
+                transmuxer_free: free,
+            }
+            await expectAsync(
+                transmuxer.transmux(adts(100))
+            ).toBeRejectedWithError(WebAssembly.RuntimeError)
+            other.dispose()
+            expect(free).not.toHaveBeenCalled()
+        })
 
-            const result = transmuxer.transmux(data.buffer)
-            expect(result.initSegment).not.toBeNull()
-            expect(result.duration).toBeGreaterThan(0)
+        it('frees a disposed transmuxer, which starts over if used again', async () => {
+            const transmuxer = createTransmuxer()
+            transmuxer.dispose()
+            await transmuxer.transmux(adts(100))
+            transmuxer.dispose()
+            const result = await transmuxer.transmux(adts(100))
+            expect(readFragments(result.mediaSegment)[0].baseDecodeTime).toBe(0)
         })
     })
 })

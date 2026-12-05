@@ -103,9 +103,24 @@ player.load({
 ```
 
 > **Note:** HLS via MSE supports both fMP4 streams (those with `#EXT-X-MAP`) and
-> MPEG-TS streams, which are transmuxed to fMP4 on the fly. MPEG-TS via MSE does
-> not support encrypted content — for encrypted MPEG-TS, use native HLS playback
-> on Safari and iOS by loading the stream with the `'src'` track type.
+> MPEG-TS streams. MPEG-TS video is appended as `video/mp2t` where the
+> platform's MSE supports it, and otherwise transmuxed to fMP4 on the fly by a
+> WebAssembly transmuxer; audio-only MPEG-TS and packed audio (ADTS) are always
+> transmuxed. MPEG-TS via MSE does not support encrypted content — for encrypted
+> MPEG-TS, use native HLS playback on Safari and iOS by loading the stream with
+> the `'src'` track type.
+>
+> To always transmux MPEG-TS (e.g. on a platform whose native MPEG-TS playback
+> is unreliable), deny the container; to always append it natively, allow it:
+>
+> ```ts
+> player.configure({ containerOverrides: { 'video/mp2t': 'deny' } })
+> ```
+>
+> A variant with muxed audio and video (no `AUDIO` rendition group) is a single
+> video stream carrying both, so `allowedContentTypes: ['audio']` plays nothing
+> for a stream whose audio is only muxed with video. Audio-only variants beside
+> muxed variants are ignored.
 
 ### Dash Track Configuration
 

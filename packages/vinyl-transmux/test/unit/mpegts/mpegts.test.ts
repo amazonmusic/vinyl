@@ -4,249 +4,257 @@
  */
 
 import {
-    concatBuffers,
-    demuxTsSegment,
-    getPayloadOffset,
-    parsePat,
-    parsePesPts,
-    parsePmt,
-    parseTsPacketHeader,
-    stripPesHeader,
+    getMpegTsInitSegment,
+    getMpegTsTimeRange,
+    STREAM_TYPE_AAC,
+    STREAM_TYPE_H264,
+    STREAM_TYPE_ID3,
     TS_PACKET_SIZE,
     TS_SYNC_BYTE,
 } from '@amazon/vinyl-transmux'
+import { decodeBipbopTsSegment } from '../testUtil/bipbopTsFixture'
+import { toArrayBuffer } from '../testUtil/mp4Reader'
+import {
+    buildPatPacket,
+    buildPesPacket,
+    buildPmtPacket,
+    concatArrays,
+    concatPackets,
+} from '../testUtil/tsPacketBuilder'
+
+const PMT_PID = 0x100
+const VIDEO_PID = 0x101
+const AUDIO_PID = 0x102
+const ID3_PID = 0x103
+const WRAP = 2 ** 33
+
+function program(): Uint8Array[] {
+    return [
+        buildPatPacket(PMT_PID),
+        buildPmtPacket(PMT_PID, [
+            { pid: VIDEO_PID, streamType: STREAM_TYPE_H264 },
+            { pid: AUDIO_PID, streamType: STREAM_TYPE_AAC },
+            { pid: ID3_PID, streamType: STREAM_TYPE_ID3 },
+        ]),
+    ]
+}
+
+function pes(pid: number, pts?: number): Uint8Array {
+    return buildPesPacket({
+        pid,
+        streamId: pid === VIDEO_PID ? 0xe0 : pid === AUDIO_PID ? 0xc0 : 0xbd,
+        payload: new Uint8Array([0, 0, 0, 1, 0x09, 0xf0]),
+        pts,
+    })
+}
+
+function segment(...packets: Uint8Array[]): ArrayBuffer {
+    return toArrayBuffer(concatPackets(packets))
+}
+
+/** A packet with an adaptation field and no payload (adaptation_field_control 2). */
+function adaptationOnly(pid: number): Uint8Array {
+    const pkt = new Uint8Array(TS_PACKET_SIZE)
+    pkt[0] = TS_SYNC_BYTE
+    pkt[1] = 0x40 | (pid >> 8)
+    pkt[2] = pid & 0xff
+    pkt[3] = 0x20
+    pkt[4] = 183
+    return pkt
+}
+
+/** A PES packet whose adaptation field leaves `payloadSize` bytes for the payload. */
+function shortPayload(pid: number, payloadSize: number): Uint8Array {
+    const pkt = buildPesPacket({
+        pid,
+        streamId: 0xe0,
+        payload: new Uint8Array(),
+        pts: 0,
+    })
+    const header = pkt.slice(4, 4 + payloadSize)
+    pkt[3] = 0x30
+    pkt[4] = 183 - payloadSize
+    pkt.fill(0xff, 5, TS_PACKET_SIZE - payloadSize)
+    pkt.set(header, TS_PACKET_SIZE - payloadSize)
+    return pkt
+}
+
+/** A continuation packet (no payload unit start). */
+function continuation(pid: number): Uint8Array {
+    const pkt = pes(pid, 0)
+    pkt[1] &= ~0x40
+    return pkt
+}
 
 describe('mpegts', () => {
-    describe('parseTsPacketHeader', () => {
-        it('parses PID from bytes 1-2', () => {
-            const pkt = new Uint8Array(TS_PACKET_SIZE)
-            pkt[0] = TS_SYNC_BYTE
-            pkt[1] = 0x01 // PID high bits
-            pkt[2] = 0x00 // PID low bits = 0x100
-            pkt[3] = 0x10 // adaptation=01, cc=0
-            const header = parseTsPacketHeader(pkt, 0)
-            expect(header.pid).toBe(0x100)
+    describe('getMpegTsInitSegment', () => {
+        it('returns the first PAT and PMT packets', () => {
+            const [pat, pmt] = program()
+            const init = getMpegTsInitSegment(
+                segment(pat, pes(VIDEO_PID, 0), pmt, pes(VIDEO_PID, 3000))
+            )!
+            expect(new Uint8Array(init)).toEqual(concatArrays(pat, pmt))
         })
 
-        it('parses payload unit start indicator', () => {
-            const pkt = new Uint8Array(TS_PACKET_SIZE)
-            pkt[0] = TS_SYNC_BYTE
-            pkt[1] = 0x40 // PUSI set
-            pkt[3] = 0x10
+        it('reads bipbop', () => {
+            const init = new Uint8Array(
+                getMpegTsInitSegment(toArrayBuffer(decodeBipbopTsSegment()))!
+            )
+            expect(init.length).toBe(TS_PACKET_SIZE * 2)
+            expect(init[0]).toBe(TS_SYNC_BYTE)
+            expect(init[TS_PACKET_SIZE]).toBe(TS_SYNC_BYTE)
+        })
+
+        it('finds the stream after leading and interleaved garbage', () => {
+            const [pat, pmt] = program()
+            const data = concatArrays(
+                new Uint8Array([1, 2, 3]),
+                pat,
+                pmt,
+                new Uint8Array([9]),
+                pes(VIDEO_PID, 9000)
+            )
             expect(
-                parseTsPacketHeader(pkt, 0).payloadUnitStartIndicator
-            ).toBeTrue()
+                new Uint8Array(getMpegTsInitSegment(toArrayBuffer(data))!)
+            ).toEqual(concatArrays(pat, pmt))
+            expect(getMpegTsTimeRange(toArrayBuffer(data))).toEqual({
+                start: 0.1,
+                end: 0.1,
+            })
+        })
 
-            pkt[1] = 0x00
+        it("skips a PAT's network PID entry and invalid tables", () => {
+            const [pat, pmt] = program()
+            // program 0 (network PID) then program 1.
+            const withNetwork = buildPatPacket(PMT_PID)
+            withNetwork.set([0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 0, 0xe0, 0x10], 6)
+            withNetwork.set([0, 1, 0xe0 | (PMT_PID >> 8), PMT_PID & 0xff], 17)
+            const notPat = pat.slice()
+            notPat[5] = 0x42
+            const onlyNetwork = pat.slice()
+            onlyNetwork[13] = 0
+            onlyNetwork[14] = 0
+            const notPmt = pmt.slice()
+            notPmt[5] = 0x42
+            const init = getMpegTsInitSegment(
+                segment(
+                    adaptationOnly(0),
+                    notPat,
+                    onlyNetwork,
+                    withNetwork,
+                    notPmt,
+                    pmt
+                )
+            )!
+            expect(new Uint8Array(init)).toEqual(concatArrays(withNetwork, pmt))
+        })
+
+        it('is null without a program', () => {
+            const [pat] = program()
+            expect(getMpegTsInitSegment(new ArrayBuffer(0))).toBeNull()
+            expect(getMpegTsInitSegment(new ArrayBuffer(400))).toBeNull()
+            expect(getMpegTsInitSegment(segment(pes(VIDEO_PID, 0)))).toBeNull()
+            expect(getMpegTsInitSegment(segment(pat))).toBeNull()
+        })
+    })
+
+    describe('getMpegTsTimeRange', () => {
+        it('spans the video PTS plus a frame', () => {
+            // Presentation order differs from decode order.
+            const range = getMpegTsTimeRange(
+                segment(
+                    ...program(),
+                    pes(AUDIO_PID, 0),
+                    pes(VIDEO_PID, 9000),
+                    pes(VIDEO_PID, 3000),
+                    pes(VIDEO_PID, 6000),
+                    pes(ID3_PID, 0)
+                )
+            )
+            expect(range).toEqual({ start: 3000 / 90000, end: 12000 / 90000 })
+        })
+
+        it('uses audio without video', () => {
+            const range = getMpegTsTimeRange(
+                segment(
+                    ...program(),
+                    pes(AUDIO_PID, 1000),
+                    pes(AUDIO_PID, 2920),
+                    pes(AUDIO_PID, 4840)
+                )
+            )
+            expect(range).toEqual({ start: 1000 / 90000, end: 6760 / 90000 })
+        })
+
+        it('ends at the last PTS with a single timestamp', () => {
+            const range = getMpegTsTimeRange(
+                segment(
+                    ...program(),
+                    pes(VIDEO_PID, 9000),
+                    pes(VIDEO_PID, 9000)
+                )
+            )
+            expect(range).toEqual({ start: 0.1, end: 0.1 })
+        })
+
+        it('unwraps timestamps that wrap within the segment', () => {
             expect(
-                parseTsPacketHeader(pkt, 0).payloadUnitStartIndicator
-            ).toBeFalse()
+                getMpegTsTimeRange(
+                    segment(
+                        ...program(),
+                        pes(VIDEO_PID, WRAP - 3000),
+                        pes(VIDEO_PID, 0),
+                        pes(VIDEO_PID, 3000)
+                    )
+                )
+            ).toEqual({
+                start: (WRAP - 3000) / 90000,
+                end: (WRAP + 6000) / 90000,
+            })
+            expect(
+                getMpegTsTimeRange(
+                    segment(
+                        ...program(),
+                        pes(VIDEO_PID, 1000),
+                        pes(VIDEO_PID, WRAP - 2000)
+                    )
+                )
+            ).toEqual({ start: -2000 / 90000, end: 4000 / 90000 })
         })
 
-        it('parses adaptation field control', () => {
-            const pkt = new Uint8Array(TS_PACKET_SIZE)
-            pkt[0] = TS_SYNC_BYTE
-            pkt[3] = 0x30 // adaptation=11
-            expect(parseTsPacketHeader(pkt, 0).adaptationFieldControl).toBe(3)
+        it('ignores packets without a PES timestamp', () => {
+            const noStartCode = pes(VIDEO_PID, 3000)
+            noStartCode[4] = 0xff
+            const range = getMpegTsTimeRange(
+                segment(
+                    ...program(),
+                    pes(0x200, 0),
+                    pes(VIDEO_PID),
+                    noStartCode,
+                    shortPayload(VIDEO_PID, 10),
+                    adaptationOnly(VIDEO_PID),
+                    shortPayload(VIDEO_PID, 0),
+                    continuation(VIDEO_PID),
+                    pes(VIDEO_PID, 9000)
+                )
+            )
+            expect(range).toEqual({ start: 0.1, end: 0.1 })
         })
 
-        it('parses continuity counter', () => {
-            const pkt = new Uint8Array(TS_PACKET_SIZE)
-            pkt[0] = TS_SYNC_BYTE
-            pkt[3] = 0x1a // cc=10
-            expect(parseTsPacketHeader(pkt, 0).continuityCounter).toBe(10)
-        })
-    })
-
-    describe('getPayloadOffset', () => {
-        it('returns offset+4 when no adaptation field', () => {
-            const pkt = new Uint8Array(TS_PACKET_SIZE)
-            expect(getPayloadOffset(pkt, 0, 1)).toBe(4)
+        it('reads bipbop', () => {
+            const range = getMpegTsTimeRange(
+                toArrayBuffer(decodeBipbopTsSegment())
+            )!
+            expect(range.start).toBeGreaterThan(0)
+            expect(range.end).toBeGreaterThanOrEqual(range.start)
         })
 
-        it('skips adaptation field when present', () => {
-            const pkt = new Uint8Array(TS_PACKET_SIZE)
-            pkt[4] = 7 // adaptation field length
-            expect(getPayloadOffset(pkt, 0, 3)).toBe(12) // 4 + 1 + 7
-        })
-    })
-
-    describe('parsePat', () => {
-        it('extracts PMT PID from PAT payload', () => {
-            // Minimal PAT: pointer(1) + table header(8) + program(4)
-            const data = new Uint8Array(13)
-            data[0] = 0 // pointer field
-            // table_id=0, section_syntax_indicator, section_length
-            data[1] = 0x00
-            data[2] = 0xb0
-            data[3] = 0x09
-            // transport_stream_id, version, section_number, last_section_number
-            data[4] = 0x00
-            data[5] = 0x01
-            data[6] = 0xc1
-            data[7] = 0x00
-            data[8] = 0x00
-            // program_number = 1
-            data[9] = 0x00
-            data[10] = 0x01
-            // PMT PID = 0x100
-            data[11] = 0x01
-            data[12] = 0x00
-            expect(parsePat(data, 0)).toBe(0x100)
-        })
-    })
-
-    describe('parsePmt', () => {
-        it('extracts elementary stream entries', () => {
-            // Minimal PMT
-            const data = new Uint8Array(22)
-            data[0] = 0 // pointer field
-            data[1] = 0x02 // table_id
-            data[2] = 0xb0
-            data[3] = 17 // section_length
-            // transport_stream_id, version, section, last_section
-            data[4] = 0x00
-            data[5] = 0x01
-            data[6] = 0xc1
-            data[7] = 0x00
-            data[8] = 0x00
-            // PCR_PID
-            data[9] = 0xe1
-            data[10] = 0x00
-            // program_info_length = 0
-            data[11] = 0xf0
-            data[12] = 0x00
-            // Stream entry: AAC (0x0f), PID=0x101
-            data[13] = 0x0f // stream_type
-            data[14] = 0xe1 // PID high
-            data[15] = 0x01 // PID low
-            data[16] = 0xf0
-            data[17] = 0x00 // ES info length = 0
-            // CRC (4 bytes, ignored by parser)
-
-            const entries = parsePmt(data, 0)
-            expect(entries.length).toBe(1)
-            expect(entries[0].streamType).toBe(0x0f)
-            expect(entries[0].pid).toBe(0x101)
-        })
-    })
-
-    describe('stripPesHeader', () => {
-        it('strips PES header and returns payload', () => {
-            const data = new Uint8Array(15)
-            data[0] = 0x00
-            data[1] = 0x00
-            data[2] = 0x01
-            data[3] = 0xc0 // stream_id
-            data[4] = 0x00
-            data[5] = 0x09 // PES packet length
-            data[6] = 0x80
-            data[7] = 0x00 // no PTS/DTS
-            data[8] = 0x00 // PES header data length = 0
-            // payload
-            data[9] = 0xaa
-            data[10] = 0xbb
-            const payload = stripPesHeader(data)
-            expect(payload[0]).toBe(0xaa)
-            expect(payload[1]).toBe(0xbb)
-        })
-
-        it('returns data as-is when no PES start code', () => {
-            const data = new Uint8Array([0xaa, 0xbb, 0xcc])
-            expect(stripPesHeader(data)).toBe(data)
-        })
-    })
-
-    describe('parsePesPts', () => {
-        it('returns -1 when no PES start code', () => {
-            const data = new Uint8Array([0xaa, 0xbb, 0xcc])
-            expect(parsePesPts(data)).toBe(-1)
-        })
-
-        it('returns -1 when PTS flag is not set', () => {
-            const data = new Uint8Array(14)
-            data[0] = 0x00
-            data[1] = 0x00
-            data[2] = 0x01
-            data[3] = 0xc0
-            data[7] = 0x00 // no PTS flag
-            expect(parsePesPts(data)).toBe(-1)
-        })
-
-        it('extracts PTS from PES header', () => {
-            const data = new Uint8Array(14)
-            data[0] = 0x00
-            data[1] = 0x00
-            data[2] = 0x01
-            data[3] = 0xc0
-            data[7] = 0x80 // PTS present
-            data[8] = 5 // header data length
-            // PTS = 0 (all marker bits set, value bits 0)
-            data[9] = 0x21 // 0010 0001
-            data[10] = 0x00
-            data[11] = 0x01
-            data[12] = 0x00
-            data[13] = 0x01
-            expect(parsePesPts(data)).toBe(0)
-        })
-    })
-
-    describe('concatBuffers', () => {
-        it('concatenates multiple buffers', () => {
-            const a = new Uint8Array([1, 2])
-            const b = new Uint8Array([3, 4, 5])
-            const result = concatBuffers([a, b])
-            expect(result).toEqual(new Uint8Array([1, 2, 3, 4, 5]))
-        })
-
-        it('returns empty array for empty input', () => {
-            expect(concatBuffers([])).toEqual(new Uint8Array(0))
-        })
-    })
-
-    describe('demuxTsSegment', () => {
-        it('returns empty array for empty input', () => {
-            expect(demuxTsSegment(new Uint8Array(0))).toEqual([])
-        })
-
-        it('skips packets without sync byte', () => {
-            const data = new Uint8Array(TS_PACKET_SIZE)
-            data[0] = 0x00 // not sync byte
-            expect(demuxTsSegment(data)).toEqual([])
-        })
-
-        it('skips packets with adaptation-only (no payload)', () => {
-            const data = new Uint8Array(TS_PACKET_SIZE)
-            data[0] = TS_SYNC_BYTE
-            data[3] = 0x20 // adaptation_field_control = 2 (adaptation only, no payload)
-            expect(demuxTsSegment(data)).toEqual([])
-        })
-
-        it('skips streams with no data packets', async () => {
-            const {
-                buildPatPacket,
-                buildPmtPacket,
-                buildPesPacket,
-                buildAdtsFrame,
-                concatPackets,
-            } = await import('../testUtil/tsPacketBuilder')
-            const data = concatPackets([
-                buildPatPacket(0x100),
-                buildPmtPacket(0x100, [
-                    { pid: 0x101, streamType: 0x0f }, // AAC
-                    { pid: 0x102, streamType: 0x1b }, // H.264 — no data packets
-                ]),
-                buildPesPacket({
-                    pid: 0x101,
-                    streamId: 0xc0,
-                    payload: buildAdtsFrame(50),
-                    pts: 0,
-                }),
-            ])
-            const streams = demuxTsSegment(data)
-            // Only the audio stream should be returned
-            expect(streams.length).toBe(1)
-            expect(streams[0].pid).toBe(0x101)
+        it('is null without a program or timestamps', () => {
+            expect(getMpegTsTimeRange(new ArrayBuffer(0))).toBeNull()
+            expect(getMpegTsTimeRange(segment(...program()))).toBeNull()
+            expect(
+                getMpegTsTimeRange(segment(...program(), pes(VIDEO_PID)))
+            ).toBeNull()
         })
     })
 })

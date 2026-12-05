@@ -91,10 +91,15 @@ async function probeVariantCodecs(
         // A server that ignores the Range header returns the whole segment;
         // its first probe bytes are enough to read the codecs. The transmuxer
         // throws if it finds no audio or video track.
-        const { codecs } = createTransmuxer().transmux(
-            bytes.slice(0, CODEC_PROBE_BYTES)
-        )
-        return { ...variant, codecs: codecs.join(',') }
+        const transmuxer = createTransmuxer()
+        try {
+            const { codecs } = await transmuxer.transmux(
+                bytes.slice(0, CODEC_PROBE_BYTES)
+            )
+            return { ...variant, codecs: codecs.join(',') }
+        } finally {
+            transmuxer.dispose()
+        }
     } catch (error) {
         if (abort?.aborted()) throw error
         logWarn(
