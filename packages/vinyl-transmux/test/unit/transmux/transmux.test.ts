@@ -287,6 +287,8 @@ describe('createTransmuxer', () => {
         })
 
         it('compiles the module once, instantiating it again after a discard', async () => {
+            // Compiled afresh, whatever earlier specs compiled.
+            resetTransmuxWasm()
             const compile = spyOn(WebAssembly, 'compile').and.callThrough()
             const first = await getTransmuxWasmInstance()
             discardTransmuxWasmInstance(first)
