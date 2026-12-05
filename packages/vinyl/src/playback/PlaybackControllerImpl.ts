@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { number, object, type ObjectSchema } from '@amazon/vinyl-validation'
 import {
     Abort,
     AbortError,
@@ -86,6 +87,17 @@ export interface PlaybackControllerImplOptions {
      */
     readonly stallThreshold: number
 }
+
+export const playbackControllerImplOptionsValidator: ObjectSchema<
+    Partial<PlaybackControllerImplOptions>
+> = object({
+    loopTimeAffordance: number().gte(0).optional(),
+    // Negative (the default) picks the platform's default.
+    minSeekableBuffer: number().finite().optional(),
+    playTimeout: number().gt(0).optional(),
+    seekTimeout: number().gt(0).optional(),
+    stallThreshold: number().gt(0).optional(),
+})
 
 export const defaultPlaybackControllerImplOptions = {
     loopTimeAffordance: 2,

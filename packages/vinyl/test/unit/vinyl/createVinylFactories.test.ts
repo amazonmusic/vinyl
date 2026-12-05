@@ -78,8 +78,9 @@ describe('createVinylFactories', () => {
                 media: new MockHTMLAudioElement(),
                 drm: {
                     keySystems: {
-                        [DrmKeySystem.WIDEVINE as DrmKeySystem]:
-                            'https://example.com',
+                        [DrmKeySystem.WIDEVINE]: {
+                            licenseServer: { url: 'https://example.com' },
+                        },
                     },
                 },
             })

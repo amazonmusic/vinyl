@@ -4,6 +4,12 @@
  */
 
 import {
+    isOneOf,
+    number,
+    object,
+    type ObjectSchema,
+} from '@amazon/vinyl-validation'
+import {
     type AnyRecord,
     type Clearable,
     createAbortSlot,
@@ -301,6 +307,23 @@ export interface BufferingControllerImplOptions {
      */
     readonly bufferBehind: number
 }
+
+const maxAppendSizeValidator: ObjectSchema<
+    Partial<Record<ContentType, number>>
+> = object({
+    audio: number().gt(0).optional(),
+    video: number().gt(0).optional(),
+    text: number().gt(0).optional(),
+})
+
+export const bufferingControllerImplOptionsValidator: ObjectSchema<
+    Partial<BufferingControllerImplOptions>
+> = object({
+    minBuffer: number().gte(0).optional(),
+    maxAppendSize: maxAppendSizeValidator.optional(),
+    appendMode: isOneOf('segments', 'sequence').optional(),
+    bufferBehind: number().gte(0).optional(),
+})
 
 /**
  * How far before a segment's start a removal ends, and how far

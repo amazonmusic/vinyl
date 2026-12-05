@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { number, object, type ObjectSchema } from '@amazon/vinyl-validation'
 import {
     type AnyRecord,
     countElements,
@@ -257,6 +258,13 @@ export interface TrackControllerImplOptions {
      */
     readonly preloadCapacity: number
 }
+
+export const trackControllerImplOptionsValidator: ObjectSchema<
+    Partial<TrackControllerImplOptions>
+> = object({
+    trackPrefetchCount: number().safeInteger().gte(0).optional(),
+    preloadCapacity: number().safeInteger().gte(0).optional(),
+})
 
 const defaultTrackControllerImplOptions = {
     trackPrefetchCount: 2,

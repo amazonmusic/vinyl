@@ -4,6 +4,12 @@
  */
 
 import {
+    boolean,
+    number,
+    object,
+    type ObjectSchema,
+} from '@amazon/vinyl-validation'
+import {
     type AnyRecord,
     type Clearable,
     createDisposer,
@@ -109,6 +115,14 @@ export interface AutoResetControllerImplOptions {
      */
     readonly retryInterval: number
 }
+
+export const autoResetControllerImplOptionsValidator: ObjectSchema<
+    Partial<AutoResetControllerImplOptions>
+> = object({
+    enabled: boolean().optional(),
+    maxRetries: number().safeInteger().gte(0).optional(),
+    retryInterval: number().gte(0).optional(),
+})
 
 export const defaultResetControllerOptions = {
     enabled: true,
