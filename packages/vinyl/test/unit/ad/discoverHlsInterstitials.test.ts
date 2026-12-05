@@ -80,6 +80,7 @@ describe('discoverHlsInterstitials', () => {
                     duration: 10,
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                     programDateTime: '2024-01-01T00:00:00.000Z',
                 },
                 {
@@ -87,6 +88,7 @@ describe('discoverHlsInterstitials', () => {
                     duration: 10,
                     sequenceNumber: 1,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                 },
             ],
             dateRanges: [
@@ -109,12 +111,14 @@ describe('discoverHlsInterstitials', () => {
                     duration: 10,
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                 },
                 {
                     uri: 'seg1.ts',
                     duration: 10,
                     sequenceNumber: 1,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                     // Anchor: media time 10 == this wall clock.
                     programDateTime: '2024-01-01T00:00:10.000Z',
                 },
@@ -493,6 +497,7 @@ describe('discoverHlsInterstitials', () => {
                     duration: 30,
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                     programDateTime: '2024-01-01T00:00:00.000Z',
                 },
             ],
@@ -531,6 +536,7 @@ describe('discoverHlsInterstitials', () => {
                     duration: 30,
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                     programDateTime: '2024-01-01T00:00:00.000Z',
                 },
             ],
@@ -555,6 +561,7 @@ describe('discoverHlsInterstitials', () => {
                     duration: 30,
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                     programDateTime: 'bogus',
                 },
             ],
@@ -592,6 +599,7 @@ describe('discoverHlsInterstitials', () => {
                     duration: 30,
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                     programDateTime: '2024-01-01T00:00:00.000Z',
                 },
             ],
@@ -610,6 +618,7 @@ describe('discoverHlsInterstitials', () => {
                     duration: 60,
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                     programDateTime: '2024-01-01T00:00:00.000Z',
                 },
             ],
@@ -639,6 +648,7 @@ describe('discoverHlsInterstitials', () => {
                     programDateTime: '2024-01-01T00:00:00.000Z',
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                 },
             ],
             dateRanges: [
@@ -664,6 +674,7 @@ describe('discoverHlsInterstitials', () => {
                     programDateTime: '2024-01-01T00:00:00.000Z',
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                 },
             ],
             dateRanges: [
@@ -688,6 +699,7 @@ describe('discoverHlsInterstitials', () => {
                     programDateTime: '2024-01-01T00:00:00.000Z',
                     sequenceNumber: 0,
                     discontinuity: false,
+                    discontinuitySequence: 0,
                 },
             ],
             dateRanges: [
@@ -712,6 +724,7 @@ describe('discoverHlsInterstitials', () => {
         duration: 60,
         sequenceNumber: 0,
         discontinuity: false,
+        discontinuitySequence: 0,
         programDateTime: '2024-01-01T00:00:00.000Z',
     }
 

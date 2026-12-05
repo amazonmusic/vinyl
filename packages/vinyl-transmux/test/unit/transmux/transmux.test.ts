@@ -6,6 +6,7 @@
 import {
     createTransmuxer,
     getMpegTsTimeRange,
+    discardTransmuxWasmInstance,
     getTransmuxWasmInstance,
     preloadTransmuxer,
     resetTransmuxWasm,
@@ -265,9 +266,13 @@ describe('createTransmuxer', () => {
             expect(
                 findBoxes(new Uint8Array(first.initSegment), 'trak').length
             ).toBe(1)
-            // A later segment's video has no track; it's dropped.
+            // A later segment's video has no track; it's dropped. (Its audio
+            // config differs, so the init is rebuilt, still with one track.)
             const second = await transmuxer.transmux(bipbop())
-            expect(second.initSegment).toBe(first.initSegment)
+            expect(
+                findBoxes(new Uint8Array(second.initSegment), 'trak').length
+            ).toBe(1)
+            expect(second.codecs).toEqual(first.codecs)
             expect(
                 readFragments(second.mediaSegment).map((f) => f.trackId)
             ).toEqual([1])
@@ -279,6 +284,15 @@ describe('createTransmuxer', () => {
 
         it('preloads the module', async () => {
             await expectAsync(preloadTransmuxer()).toBeResolved()
+        })
+
+        it('compiles the module once, instantiating it again after a discard', async () => {
+            const compile = spyOn(WebAssembly, 'compile').and.callThrough()
+            const first = await getTransmuxWasmInstance()
+            discardTransmuxWasmInstance(first)
+            const second = await getTransmuxWasmInstance()
+            expect(second).not.toBe(first)
+            expect(compile).toHaveBeenCalledTimes(1)
         })
 
         it('rejects without WebAssembly support', async () => {
@@ -357,6 +371,28 @@ describe('createTransmuxer', () => {
             transmuxer.dispose()
             const result = await transmuxer.transmux(adts(100))
             expect(readFragments(result.mediaSegment)[0].baseDecodeTime).toBe(0)
+        })
+
+        it('rejects a transmux() pending when disposed, without leaking a handle', async () => {
+            const transmuxer = createTransmuxer()
+            await transmuxer.transmux(adts(100))
+            const instance = (await getTransmuxWasmInstance()) as {
+                exports: TransmuxWasmInstance['exports']
+            }
+            const exports = instance.exports
+            const created = jasmine
+                .createSpy('transmuxer_new')
+                .and.callFake(exports.transmuxer_new)
+            instance.exports = { ...exports, transmuxer_new: created }
+            const pending = transmuxer.transmux(adts(100))
+            transmuxer.dispose()
+            await expectAsync(pending).toBeRejectedWithError(/disposed/)
+            expect(created).not.toHaveBeenCalled()
+            instance.exports = exports
+            // Usable again afterwards, starting over.
+            const result = await transmuxer.transmux(adts(100))
+            expect(readFragments(result.mediaSegment)[0].baseDecodeTime).toBe(0)
+            transmuxer.dispose()
         })
     })
 })

@@ -77,8 +77,10 @@ export interface VinylOptions {
      * HLS MPEG-TS is appended as `video/mp2t` where the platform supports it
      * and transmuxed to fMP4 otherwise; `{ 'video/mp2t': 'deny' }` always
      * transmuxes (e.g. on a platform whose native MPEG-TS playback is
-     * unreliable), and `{ 'video/mp2t': 'allow' }` never does. Empty by
-     * default.
+     * unreliable), and `{ 'video/mp2t': 'allow' }` appends natively even where
+     * the platform reports it unsupported. Once a native MPEG-TS append fails,
+     * the track reloads and MPEG-TS is transmuxed for the rest of the page's
+     * life, even with `'allow'`. Empty by default.
      */
     readonly containerOverrides: ContainerOverrides
 

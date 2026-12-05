@@ -15,7 +15,8 @@
  *
  * For HLS MPEG-TS, the override decides whether segments are appended as
  * `video/mp2t` or transmuxed to fMP4: `{ 'video/mp2t': 'deny' }` always
- * transmuxes, `{ 'video/mp2t': 'allow' }` always appends MPEG-TS.
+ * transmuxes, `{ 'video/mp2t': 'allow' }` appends MPEG-TS until an append of
+ * it fails (which transmuxes it for the rest of the page's life).
  */
 export type ContainerOverride = 'allow' | 'deny'
 

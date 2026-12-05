@@ -35,6 +35,7 @@ describe('discoverHlsScte35AdBreaks', () => {
         const segments: HlsSegment[] = []
         let time = 0
         let discontinuity = false
+        let discontinuitySequence = 0
         for (const item of layout) {
             if (item === '|') {
                 discontinuity = true
@@ -45,6 +46,9 @@ describe('discoverHlsScte35AdBreaks', () => {
                 duration: item,
                 sequenceNumber: segments.length,
                 discontinuity,
+                discontinuitySequence: discontinuity
+                    ? ++discontinuitySequence
+                    : discontinuitySequence,
                 ...(pdt &&
                     (segments.length === 0 || discontinuity) && {
                         programDateTime: date(time),

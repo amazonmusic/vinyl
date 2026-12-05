@@ -7,7 +7,7 @@ import process from 'node:process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import type { BuildOptions } from 'esbuild'
+import type { BuildOptions, Plugin } from 'esbuild'
 import { vinylDefaultTscOptions } from './vinylDefaultTscOptions.js'
 import { tscPlugin } from '../esbuild/TypeDeclarationsPlugin.js'
 import { compatTransformPlugin } from '../esbuild/CompatTransformPlugin.js'
@@ -33,6 +33,13 @@ export interface VinylPackageOptions {
      * Can be set to add additional entry points for bundling.
      */
     readonly buildOptions?: BuildOptions[]
+
+    /**
+     * Plugins added to the package's own esm and cjs builds (`dist/index.js`
+     * and `dist/index.cjs`), e.g. to keep a dynamically imported module
+     * external. Each can read `build.initialOptions.format`.
+     */
+    readonly plugins?: readonly Plugin[]
 
     /**
      * Options to apply to each esbuild target defined in `buildOptions`.
@@ -190,7 +197,7 @@ export function buildVinylPackage(options?: VinylPackageOptions) {
             {
                 entryPoints: ['src/index.ts'],
                 ...commonOptions,
-                plugins: [tsc, pureExportsPlugin],
+                plugins: [tsc, pureExportsPlugin, ...(options?.plugins ?? [])],
                 outfile: 'dist/index.js',
             },
             {
@@ -198,7 +205,7 @@ export function buildVinylPackage(options?: VinylPackageOptions) {
                 ...commonOptions,
                 format: 'cjs',
                 // No need to run tsc again, esm entry point compiles declarations
-                plugins: [pureExportsPlugin],
+                plugins: [pureExportsPlugin, ...(options?.plugins ?? [])],
                 outfile: 'dist/index.cjs',
             },
             ...(options?.buildOptions ?? []),

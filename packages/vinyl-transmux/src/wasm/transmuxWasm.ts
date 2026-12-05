@@ -4,7 +4,6 @@
  */
 
 import { base64ToByteArray } from '@amazon/vinyl-util'
-import { transmuxWasmBase64 } from './transmuxWasmBinary'
 
 /**
  * The exports of the transmuxer's WebAssembly module (see rust/src/lib.rs).
@@ -43,12 +42,24 @@ export interface TransmuxWasmInstance {
 let modulePromise: Promise<WebAssembly.Module> | null = null
 let instancePromise: Promise<TransmuxWasmInstance> | null = null
 
+/**
+ * Imports the module's binary on first use, so it stays out of the main bundle
+ * (and out of pages that never transmux, e.g. where MPEG-TS is appended
+ * natively), and compiles it.
+ */
+async function compileModule(): Promise<WebAssembly.Module> {
+    // The test runtime's (tsx) dynamic import adds a branch no test takes.
+    /* c8 ignore next */
+    const { transmuxWasmBase64 } = await import('./transmuxWasmBinary')
+    return WebAssembly.compile(base64ToByteArray(transmuxWasmBase64))
+}
+
 async function instantiate(): Promise<TransmuxWasmInstance> {
     if (typeof WebAssembly !== 'object') {
         throw new Error('The transmuxer requires WebAssembly support')
     }
     // Compiled once: a platform that can't compile it never will.
-    modulePromise ??= WebAssembly.compile(base64ToByteArray(transmuxWasmBase64))
+    modulePromise ??= compileModule()
     const instance = await WebAssembly.instantiate(await modulePromise, {})
     return { exports: instance.exports as unknown as TransmuxWasmExports }
 }

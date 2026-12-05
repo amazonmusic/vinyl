@@ -19,9 +19,11 @@ export interface HlsVariantStreams {
     readonly codecs: readonly string[]
 
     /**
-     * True when the variant's segments carry its audio along with its video
+     * True when the variant's segments carry AAC audio along with its video
      * and no variant has an AUDIO rendition group with a URI: the variant is
-     * one video stream whose codecs include the audio.
+     * one video stream whose codecs include the audio. Other muxed audio
+     * codecs (e.g. AC-3, MP3) are dropped, since the transmuxer (which every
+     * platform may fall back to) only carries AAC.
      */
     readonly muxed: boolean
 
@@ -62,7 +64,10 @@ export function getHlsVariantStreams(
     const anyDemuxedAudio = variants.some((v) => v.hasDemuxedAudio)
     const withMuxed = variants.map((v) => ({
         ...v,
-        muxed: v.types.has('video') && v.types.has('audio') && !anyDemuxedAudio,
+        muxed:
+            v.types.has('video') &&
+            v.codecs.some(isAacCodec) &&
+            !anyDemuxedAudio,
     }))
     const hasMuxedVariants = withMuxed.some((v) => v.muxed)
     return withMuxed.map(
@@ -77,4 +82,13 @@ export function getHlsVariantStreams(
             ),
         })
     )
+}
+
+/**
+ * Whether `codec` is AAC (`mp4a.40.*` other than MP3's `mp4a.40.34`), the
+ * audio the transmuxer carries.
+ */
+export function isAacCodec(codec: string): boolean {
+    const lower = codec.toLowerCase()
+    return lower.startsWith('mp4a.40.') && lower !== 'mp4a.40.34'
 }

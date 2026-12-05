@@ -36,6 +36,14 @@ export interface HlsSegment {
     /** Whether this segment begins a new discontinuity sequence (EXT-X-DISCONTINUITY). */
     readonly discontinuity: boolean
 
+    /**
+     * The discontinuity sequence number of this segment: the playlist's
+     * EXT-X-DISCONTINUITY-SEQUENCE (0 without one) plus the discontinuities at
+     * or before it. Unlike counting discontinuities in the playlist, it stays
+     * the same for a segment as a live playlist's window slides.
+     */
+    readonly discontinuitySequence: number
+
     /** An absolute date/time corresponding to the start of this segment (EXT-X-PROGRAM-DATE-TIME), if any. */
     readonly programDateTime?: string
 }

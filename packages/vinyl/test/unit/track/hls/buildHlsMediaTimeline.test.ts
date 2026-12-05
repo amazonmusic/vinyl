@@ -692,6 +692,30 @@ describe('buildHlsMediaTimeline', () => {
         )
     })
 
+    it('drops muxed audio the transmuxer cannot carry (not AAC)', () => {
+        const qualities = buildHlsMediaTimeline(
+            deps,
+            createTsManifestData([
+                { ...muxedVariant, codecs: 'avc1.4d401f,ac-3' },
+            ])
+        ).periods[0].qualities.map((q) => q.metadata)
+        expect(
+            qualities.map((q) => [q.contentType, q.codecs, q.mimeType])
+        ).toEqual([['video', 'avc1.4d401f', 'video/mp4; codecs="avc1.4d401f"']])
+    })
+
+    it('treats MP3 (mp4a.40.34) muxed with video as not AAC', () => {
+        const qualities = buildHlsMediaTimeline(
+            deps,
+            createTsManifestData([
+                { ...muxedVariant, codecs: 'avc1.4d401f,mp4a.40.34' },
+            ])
+        ).periods[0].qualities.map((q) => q.metadata)
+        expect(qualities.map((q) => [q.contentType, q.codecs])).toEqual([
+            ['video', 'avc1.4d401f'],
+        ])
+    })
+
     it('leaves out audio-only variants beside muxed variants', () => {
         const timeline = buildHlsMediaTimeline(
             deps,
@@ -810,6 +834,57 @@ describe('buildHlsMediaTimeline', () => {
             expect(transmuxed.quality.decoderId).toBe(
                 quality.metadata.decoderId
             )
+        })
+
+        it('gives each discontinuity sequence its own decoder, so a changed codec configuration reinitializes', async () => {
+            const segments = [
+                {
+                    duration: 4,
+                    uri: 's0.ts',
+                    discontinuity: false,
+                    discontinuitySequence: 2,
+                },
+                {
+                    duration: 4,
+                    uri: 's1.ts',
+                    discontinuity: true,
+                    discontinuitySequence: 3,
+                },
+                {
+                    duration: 4,
+                    uri: 's2.ts',
+                    discontinuity: false,
+                    discontinuitySequence: 3,
+                },
+            ]
+            for (const canPlay of [false, true]) {
+                const timeline = buildHlsMediaTimeline(
+                    {
+                        ...deps,
+                        capabilities: { canPlayTypeMse: () => canPlay },
+                    },
+                    createManifestData([muxedVariant], {
+                        targetDuration: 4,
+                        segments,
+                    } as unknown as HlsMediaPlaylist)
+                )
+                const quality = timeline.periods[0].qualities[0]
+                const ids = await Promise.all(
+                    [1, 5, 9].map(
+                        async (t) =>
+                            (await quality.getSegment(t))!.quality.decoderId
+                    )
+                )
+                const native = canPlay ? '#video/mp2t' : ''
+                const base = quality.metadata.decoderId
+                expect(ids)
+                    .withContext(canPlay ? 'native' : 'transmuxed')
+                    .toEqual([
+                        `${base}#d2${native}`,
+                        `${base}#d3${native}`,
+                        `${base}#d3${native}`,
+                    ])
+            }
         })
 
         it("doesn't fail the init data when the media data's load is aborted", async () => {
@@ -988,7 +1063,8 @@ describe('buildHlsMediaTimeline', () => {
                         mimeType
                     )
                 ).toBeFalse()
-                // An override still decides.
+                // Even when allowed, so the reload after the failure can't
+                // fail natively again.
                 expect(
                     appendsMpegTs(
                         {
@@ -999,7 +1075,7 @@ describe('buildHlsMediaTimeline', () => {
                         },
                         mimeType
                     )
-                ).toBeTrue()
+                ).toBeFalse()
             } finally {
                 clearCodecDenylist()
             }

@@ -78,7 +78,9 @@ pub struct AccessUnit {
     /// The first and one past the last NAL unit index.
     pub first: usize,
     pub last: usize,
-    /// Where the access unit starts in the byte stream (its first start code, or its AUD's).
+    /// Where the access unit starts in the byte stream: the 3-byte start code prefix
+    /// (`00 00 01`) of its first NAL unit, or its AUD's. A 4-byte start code's leading zero is
+    /// left out: it may be the trailing zero of the previous PES packet.
     pub offset: usize,
     pub is_idr: bool,
 }
@@ -112,7 +114,7 @@ pub fn access_units(data: &[u8], nalus: &[Nalu]) -> (Vec<AccessUnit>, Vec<Nalu>)
             is_idr = false;
         }
         if offset.is_none() && (keep || kind == NAL_AUD) {
-            offset = Some(nalu.start_code);
+            offset = Some(nalu.start.saturating_sub(3));
         }
         if keep {
             kept.push(*nalu);
@@ -139,6 +141,14 @@ pub struct SpsInfo {
     /// The cropped picture size.
     pub width: u32,
     pub height: u32,
+    /// `log2_max_frame_num_minus4 + 4`: the bit length of a slice header's `frame_num`.
+    pub log2_max_frame_num: u8,
+    /// `frame_mbs_only_flag`: no field pictures.
+    pub frame_mbs_only: bool,
+    pub separate_colour_plane: bool,
+    /// The frame duration at 90 kHz from the VUI timing info (`2 * num_units_in_tick /
+    /// time_scale`), if present and plausible (1 to 300 fps).
+    pub frame_duration: Option<u32>,
 }
 
 /// Reads bits leniently: past the end reads zeros.
@@ -154,6 +164,7 @@ impl Bits<'_> {
         self.bit += 1;
         u32::from(v)
     }
+    #[inline(never)]
     fn bits(&mut self, n: u32) -> u32 {
         let mut v = 0u32;
         for _ in 0..n {
@@ -241,7 +252,7 @@ pub fn parse_sps(sps: &[u8]) -> Option<SpsInfo> {
             }
         }
     }
-    r.ue(); // log2_max_frame_num_minus4
+    let log2_max_frame_num = r.ue().saturating_add(4).min(16) as u8;
     let poc_type = r.ue();
     if poc_type == 0 {
         r.ue(); // log2_max_pic_order_cnt_lsb_minus4
@@ -278,13 +289,107 @@ pub fn parse_sps(sps: &[u8]) -> Option<SpsInfo> {
         width = width.saturating_sub(crop_x * left.saturating_add(right));
         height = height.saturating_sub(crop_y * top.saturating_add(bottom));
     }
+    let frame_duration = if r.bit() == 1 { vui_frame_duration(&mut r) } else { None };
     Some(SpsInfo {
         profile_idc: profile_idc as u8,
         profile_compatibility: profile_compatibility as u8,
         level_idc: level_idc as u8,
         width: width.min(u64::from(u16::MAX)) as u32,
         height: height.min(u64::from(u16::MAX)) as u32,
+        log2_max_frame_num,
+        frame_mbs_only: frame_mbs_only == 1,
+        separate_colour_plane,
+        frame_duration,
     })
+}
+
+/// Reads `vui_parameters()` up to the timing info: the frame duration at 90 kHz.
+fn vui_frame_duration(r: &mut Bits<'_>) -> Option<u32> {
+    if r.bit() == 1 && r.bits(8) == 255 {
+        r.bits(32); // sar_width, sar_height
+    }
+    if r.bit() == 1 {
+        r.bit(); // overscan_appropriate_flag
+    }
+    if r.bit() == 1 {
+        r.bits(4); // video_format, video_full_range_flag
+        if r.bit() == 1 {
+            r.bits(24); // colour_primaries, transfer_characteristics, matrix_coefficients
+        }
+    }
+    if r.bit() == 1 {
+        r.ue(); // chroma_sample_loc_type_top_field
+        r.ue(); // chroma_sample_loc_type_bottom_field
+    }
+    if r.bit() == 0 {
+        return None;
+    }
+    let num_units_in_tick = u64::from(r.bits(32));
+    let time_scale = u64::from(r.bits(32));
+    if num_units_in_tick == 0 || time_scale == 0 {
+        return None;
+    }
+    let duration = (2 * num_units_in_tick * 90_000 + time_scale / 2) / time_scale;
+    (300..=90_000).contains(&duration).then_some(duration as u32)
+}
+
+/// A field picture's `(frame_num, bottom_field_flag)` from its slice header, or `None` for a
+/// frame picture (or a NAL unit that isn't a slice with a header).
+fn slice_field(data: &[u8], nalu: &Nalu, sps: &SpsInfo) -> Option<(u32, bool)> {
+    if sps.frame_mbs_only || !matches!(nalu.kind(data), NAL_SLICE | 2 | NAL_IDR) {
+        return None;
+    }
+    let bytes = nalu.bytes(data);
+    // The header fields needed sit in the first few bytes.
+    let rbsp = unescape(crate::bytes::sub(bytes, 0, bytes.len().min(32)));
+    let mut r = Bits { data: &rbsp, bit: 8 };
+    r.ue(); // first_mb_in_slice
+    r.ue(); // slice_type
+    r.ue(); // pic_parameter_set_id
+    if sps.separate_colour_plane {
+        r.bits(2); // colour_plane_id
+    }
+    let frame_num = r.bits(u32::from(sps.log2_max_frame_num));
+    if r.bit() == 0 {
+        return None; // field_pic_flag
+    }
+    Some((frame_num, r.bit() == 1))
+}
+
+/// Merges the two fields of each complementary field pair (consecutive field pictures of
+/// opposite parity with the same `frame_num`) into one access unit: an MP4 sample holds a
+/// whole frame. `units` must be contiguous runs of `kept`, as [`access_units`] returns them.
+pub fn merge_field_pairs(data: &[u8], units: &mut Vec<AccessUnit>, kept: &[Nalu], sps: &SpsInfo) {
+    if sps.frame_mbs_only {
+        return;
+    }
+    let field_of = |unit: &AccessUnit| {
+        kept.get(unit.first..unit.last)?
+            .iter()
+            .find(|n| (NAL_SLICE..=NAL_IDR).contains(&n.kind(data)))
+            .and_then(|n| slice_field(data, n, sps))
+    };
+    // Compacts in place: `n` units are kept.
+    let mut n = 0usize;
+    // The last kept unit's first field, while it is still unpaired.
+    let mut open: Option<(u32, bool)> = None;
+    for k in 0..units.len() {
+        let unit = units[k];
+        let field = field_of(&unit);
+        match (open, field) {
+            (Some((frame_num, bottom)), Some((f, b))) if n > 0 && f == frame_num && b != bottom => {
+                units[n - 1].last = unit.last;
+                units[n - 1].is_idr |= unit.is_idr;
+                open = None;
+            }
+            _ => {
+                units[n] = unit;
+                n += 1;
+                open = field;
+            }
+        }
+    }
+    units.truncate(n);
 }
 
 #[cfg(test)]
