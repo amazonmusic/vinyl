@@ -32,6 +32,8 @@ import {
 import { throwLanguagesUnsupported } from '../track/filters/languageFilter'
 import type { CodecOverrides } from '../util/media/codecOverrides'
 import { resolveCodecOverride } from '../util/media/codecOverrides'
+import type { ContainerOverrides } from '../util/media/containerOverrides'
+import { resolveContainerOverride } from '../util/media/containerOverrides'
 import type { AudioOptions } from './AudioOptions'
 
 export interface DefaultMediaTimelineTransformerDeps {
@@ -41,6 +43,7 @@ export interface DefaultMediaTimelineTransformerDeps {
     readonly options: ObservableValue<{
         readonly audio: AudioOptions
         readonly codecOverrides?: CodecOverrides
+        readonly containerOverrides?: ContainerOverrides
     }>
 }
 
@@ -52,21 +55,24 @@ export function createDefaultMediaTimelineTransformer(
     deps: DefaultMediaTimelineTransformerDeps
 ): ObservableValue<Promise<MediaTimeline>> {
     /**
-     * Applies explicit codec overrides on top of browser support detection.
-     * An `'allow'`/`'deny'` override for a quality's codec supersedes
-     * {@link canPlayMimeType}; otherwise the browser's support check is used.
+     * Applies explicit codec and container overrides on top of browser support
+     * detection. A `'deny'` of a quality's codec or container wins; otherwise
+     * an `'allow'` of either supersedes {@link canPlayMimeType}; otherwise the
+     * browser's support check is used.
      */
     function canPlayWithOverrides(
         quality: Parameters<typeof canPlayMimeType>[1],
-        codecOverrides: CodecOverrides | undefined
+        codecOverrides: CodecOverrides | undefined,
+        containerOverrides: ContainerOverrides | undefined
     ): boolean {
         if (quality.mimeType) {
-            const override = resolveCodecOverride(
+            const codec = resolveCodecOverride(quality.mimeType, codecOverrides)
+            const container = resolveContainerOverride(
                 quality.mimeType,
-                codecOverrides
+                containerOverrides
             )
-            if (override === 'allow') return true
-            if (override === 'deny') return false
+            if (codec === 'deny' || container === 'deny') return false
+            if (codec === 'allow' || container === 'allow') return true
         }
         return canPlayMimeType(deps, quality)
     }
@@ -74,9 +80,14 @@ export function createDefaultMediaTimelineTransformer(
     async function transformTimeline(
         timeline: MediaTimeline
     ): Promise<MediaTimeline> {
-        const { audio, codecOverrides } = deps.options.value
+        const { audio, codecOverrides, containerOverrides } = deps.options.value
         let t = filterTimelineQualities(
-            (quality) => canPlayWithOverrides(quality, codecOverrides),
+            (quality) =>
+                canPlayWithOverrides(
+                    quality,
+                    codecOverrides,
+                    containerOverrides
+                ),
             throwMimeTypesUnsupported,
             timeline
         )
@@ -133,6 +144,7 @@ export function createDefaultMediaTimelineTransformer(
         timeline: deps.mediaTimeline,
         audio: deps.options.pick('audio'),
         codecOverrides: deps.options.pick('codecOverrides'),
+        containerOverrides: deps.options.pick('containerOverrides'),
     }).map(async ({ timeline }) => {
         return transformTimeline(await timeline)
     })

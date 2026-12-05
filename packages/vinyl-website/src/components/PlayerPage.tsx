@@ -60,7 +60,8 @@ const demoTracks: DemoTrack[] = [
         type: 'hls',
         contentType: 'video',
         url: `https://assets.dev.vinyl.music.amazon.dev/hls/live_static_video_audio_60s_4s_mpegts/main.m3u8`,
-        description: '60s HLS video and audio mpegts stream with transmuxing',
+        description:
+            '60s HLS video and audio MPEG-TS stream (native or transmuxed)',
     },
 ]
 

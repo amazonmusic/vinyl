@@ -207,7 +207,52 @@ describe('fragmentTime', () => {
                 timescale: 48000,
                 defaultSampleDuration: 1024,
                 editMediaTime: 0,
+                // And every track's, by track_ID.
+                tracks: new Map([
+                    [
+                        2,
+                        {
+                            timescale: 48000,
+                            defaultSampleDuration: 1024,
+                            editMediaTime: 0,
+                        },
+                    ],
+                    [
+                        1,
+                        {
+                            timescale: 15360,
+                            defaultSampleDuration: 512,
+                            editMediaTime: 1024,
+                        },
+                    ],
+                ]),
             })
+        })
+
+        it('skips a later track without a timescale', () => {
+            const trak = (id: number, timescale: number) =>
+                box(
+                    'trak',
+                    fullBox('tkhd', 0, 0, uint32(0, 0, id)),
+                    box(
+                        'mdia',
+                        fullBox('mdhd', 0, 0, uint32(0, 0, timescale, 0, 0))
+                    )
+                )
+            const data = concat(
+                box('ftyp', uint32(0)),
+                box('moov', trak(1, 90000), trak(2, 0), box('free'))
+            ).buffer
+            expect(getMp4InitTiming(data)).toEqual({
+                timescale: 90000,
+                defaultSampleDuration: 0,
+                editMediaTime: 0,
+            })
+        })
+
+        it('returns null for a moov without tracks', () => {
+            const data = concat(box('ftyp', uint32(0)), box('moov')).buffer
+            expect(getMp4InitTiming(data)).toBeNull()
         })
 
         it('uses the first trex if none matches the track', () => {
@@ -270,6 +315,96 @@ describe('fragmentTime', () => {
             defaultSampleDuration: 0,
             editMediaTime: 0,
         }
+
+        describe('with muxed tracks', () => {
+            /** A moof with a traf per track: [trackId, decodeTime, durations]. */
+            function muxedMoof(
+                ...trafs: readonly [number, number, readonly number[]][]
+            ): Uint8Array<ArrayBuffer> {
+                return box(
+                    'moof',
+                    fullBox('mfhd', 0, 0, uint32(1)),
+                    ...trafs.map(([trackId, decodeTime, durations]) =>
+                        box(
+                            'traf',
+                            fullBox('tfhd', 0, 0, uint32(trackId)),
+                            fullBox('tfdt', 0, 0, uint32(decodeTime)),
+                            fullBox(
+                                'trun',
+                                0,
+                                0x100,
+                                uint32(durations.length, ...durations)
+                            )
+                        )
+                    )
+                )
+            }
+
+            // Video at 90 kHz (track 1), audio at 22.05 kHz (track 2).
+            const muxedTiming = {
+                ...timing,
+                tracks: new Map([
+                    [1, { ...timing, timescale: 90000 }],
+                    [2, { ...timing, timescale: 22050 }],
+                ]),
+            }
+
+            it("times each track's fragments with its own timescale", () => {
+                // Audio at 10.1 s in a moof before the video's at 10 s.
+                const data = segment(
+                    muxedMoof([2, 222705, [43000]]),
+                    muxedMoof([1, 900000, [90000, 90000]])
+                )
+                // The first track's: video, 10–12 s.
+                expect(getFragmentTimeRange(data, muxedTiming)).toEqual({
+                    start: 10,
+                    end: 12,
+                })
+            })
+
+            it('reads every traf of a moof', () => {
+                const data = segment(
+                    muxedMoof([2, 0, [22050]], [1, 90000, [90000]])
+                )
+                expect(getFragmentTimeRange(data, muxedTiming)).toEqual({
+                    start: 1,
+                    end: 2,
+                })
+            })
+
+            it('uses the first track fragment a segment has without the first track', () => {
+                const data = segment(muxedMoof([2, 22050, [22050]]))
+                expect(getFragmentTimeRange(data, muxedTiming)).toEqual({
+                    start: 1,
+                    end: 2,
+                })
+            })
+
+            it('uses the default timing for an unknown track', () => {
+                const data = segment(muxedMoof([3, 30, [30]]))
+                expect(getFragmentTimeRange(data, muxedTiming)).toEqual({
+                    start: 1,
+                    end: 2,
+                })
+            })
+
+            it('uses the default timing for a traf without a tfhd', () => {
+                const data = segment(
+                    box(
+                        'moof',
+                        box(
+                            'traf',
+                            fullBox('tfdt', 0, 0, uint32(30)),
+                            fullBox('trun', 0, 0x100, uint32(1, 30))
+                        )
+                    )
+                )
+                expect(getFragmentTimeRange(data, muxedTiming)).toEqual({
+                    start: 1,
+                    end: 2,
+                })
+            })
+        })
 
         it('sums per-sample durations from the tfdt', () => {
             const data = segment(

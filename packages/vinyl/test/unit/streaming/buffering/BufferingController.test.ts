@@ -16,6 +16,7 @@ import {
     type BufferingControllerImplOptions,
     type ChangeEvent,
     clearCodecDenylist,
+    isContainerDenylisted,
     clearSourceBufferQuota,
     type ContentType,
     createEmptyMediaQualityMetadata,
@@ -795,6 +796,43 @@ describe('BufferingControllerImpl', () => {
                 contentType: 'video',
             })
             expect(getDenylistedCodecs()).toContain('hvc1.1')
+        })
+
+        it('denylists natively appended MPEG-TS, not its codecs, so the reload transmuxes', async () => {
+            const mimeType = 'video/mp2t; codecs="avc1.4d401f,mp4a.40.2"'
+            setSegmentsWithMimeType(mimeType)
+            bufferingController = createBufferingController()
+            bufferingController.activate()
+            const codecUnsupported = createEventSpy(
+                bufferingController,
+                'codecUnsupported'
+            )
+            sourceBufferController.append.and.rejectWith(
+                new SourceBufferError()
+            )
+
+            await open()
+
+            expect(bufferingController.error).toBeNull()
+            expect(codecUnsupported).toHaveBeenCalledOnceWith({
+                mimeType,
+                contentType: 'video',
+            })
+            expect(isContainerDenylisted(mimeType)).toBeTrue()
+            expect(getDenylistedCodecs()).toEqual([])
+        })
+
+        it("denylists a muxed quality's own content type's codecs first", async () => {
+            setSegmentsWithMimeType('video/mp4; codecs="avc1.4d401f,mp4a.40.2"')
+            bufferingController = createBufferingController()
+            bufferingController.activate()
+            sourceBufferController.append.and.rejectWith(
+                new SourceBufferError()
+            )
+
+            await open()
+
+            expect(getDenylistedCodecs()).toEqual(['avc1.4d401f'])
         })
 
         it('errors when the failing quality has no mimeType', async () => {

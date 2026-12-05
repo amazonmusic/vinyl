@@ -1,0 +1,24 @@
+[package]
+name = "vinyl-transmux-wasm"
+description = "MPEG-TS and ADTS to fragmented MP4 transmuxing, compiled to WebAssembly for @amazon/vinyl-transmux."
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.dev]
+panic = "abort"

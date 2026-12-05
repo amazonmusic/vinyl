@@ -38,8 +38,13 @@ import type { CodecUnsupportedEvent } from '../StreamingEventMap'
 import { type MediaSourceController } from './MediaSourceController'
 import { SEGMENT_START_AFFORDANCE } from '../SegmentController'
 import { SourceBufferError } from './error/SourceBufferError'
-import { denylistCodecsFromMimeType } from './codecDenylist'
+import {
+    denylistCodecsFromMimeType,
+    denylistContainerFromMimeType,
+} from './codecDenylist'
 import type { AppendMode } from './AppendMode'
+import { getMpegTsTimeRange } from '@amazon/vinyl-transmux'
+import { mimeTypeEssence } from '../../util/media/containerOverrides'
 
 /**
  * The interval to throttle polling the buffer.
@@ -748,6 +753,9 @@ export class BufferingControllerImpl
     private getMediaTimeRange(
         segment: SegmentReference<ArrayBuffer>
     ): MediaTimeRange | null {
+        if (mimeTypeEssence(segment.quality.mimeType) === 'video/mp2t') {
+            return getMpegTsTimeRange(segment.data)
+        }
         const timing = getInitTiming(segment.initData)
         return timing && getFragmentTimeRange(segment.data, timing)
     }
@@ -1003,9 +1011,16 @@ export class BufferingControllerImpl
         const mimeType = quality?.mimeType
         const contentType = quality?.contentType
         if (!mimeType || !contentType) return false
-        // denylistCodecsFromMimeType returns false if all codecs were already
-        // denylisted, which bounds recovery to one attempt per codec.
-        if (!denylistCodecsFromMimeType(mimeType)) return false
+        // A natively appended MPEG-TS failure first denylists the container,
+        // so the reload transmuxes the same codecs to fMP4. Each returns false
+        // if already denylisted, which bounds recovery to one attempt per
+        // container and codec.
+        if (!(
+            (mimeTypeEssence(mimeType) === 'video/mp2t' &&
+                denylistContainerFromMimeType(mimeType)) ||
+            denylistCodecsFromMimeType(mimeType, contentType)
+        ))
+            return false
         logWarn(
             this,
             'SourceBuffer append failed; denylisting codec and requesting reload:',

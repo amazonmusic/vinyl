@@ -6,6 +6,8 @@
 import {
     clearCodecDenylist,
     denylistCodecsFromMimeType,
+    denylistContainerFromMimeType,
+    isContainerDenylisted,
     getDenylistedCodecs,
     isMimeTypeDenylisted,
 } from '@amazon/vinyl'
@@ -35,6 +37,15 @@ describe('codecDenylist', () => {
             expect(
                 denylistCodecsFromMimeType('video/mp4; codecs="hvc1.1,ec-3"')
             ).toBeTrue()
+        })
+
+        it("denylists a muxed mimeType's own content type's codecs, then the others", () => {
+            const mimeType = 'video/mp4; codecs="avc1.4d401f,mp4a.40.2"'
+            expect(denylistCodecsFromMimeType(mimeType, 'video')).toBeTrue()
+            expect(getDenylistedCodecs()).toEqual(['avc1.4d401f'])
+            expect(denylistCodecsFromMimeType(mimeType, 'video')).toBeTrue()
+            expect(getDenylistedCodecs()).toEqual(['avc1.4d401f', 'mp4a.40.2'])
+            expect(denylistCodecsFromMimeType(mimeType, 'video')).toBeFalse()
         })
 
         it('returns false for a mimeType with no codecs', () => {
@@ -80,6 +91,23 @@ describe('codecDenylist', () => {
             denylistCodecsFromMimeType('video/mp4; codecs="hvc1.1"')
             clearCodecDenylist()
             expect(getDenylistedCodecs()).toEqual([])
+        })
+    })
+
+    describe('denylistContainerFromMimeType', () => {
+        it('denylists the container once, case-insensitively', () => {
+            expect(
+                denylistContainerFromMimeType('video/mp2t; codecs="avc1"')
+            ).toBeTrue()
+            expect(isContainerDenylisted('Video/MP2T')).toBeTrue()
+            expect(isContainerDenylisted('video/mp4')).toBeFalse()
+            expect(denylistContainerFromMimeType('video/mp2t')).toBeFalse()
+        })
+
+        it('is cleared with the codec denylist', () => {
+            denylistContainerFromMimeType('video/mp2t')
+            clearCodecDenylist()
+            expect(isContainerDenylisted('video/mp2t')).toBeFalse()
         })
     })
 })

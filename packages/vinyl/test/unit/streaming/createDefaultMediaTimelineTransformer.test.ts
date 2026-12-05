@@ -45,7 +45,8 @@ describe('createDefaultMediaTimelineTransformer', () => {
         timeline: MediaTimeline,
         preferredAudioLanguage: string | null = null,
         codecOverrides: Record<string, 'allow' | 'deny'> = {},
-        preferDescriptiveAudio = false
+        preferDescriptiveAudio = false,
+        containerOverrides: Record<string, 'allow' | 'deny'> = {}
     ): DefaultMediaTimelineTransformerDeps {
         return {
             capabilities,
@@ -59,6 +60,7 @@ describe('createDefaultMediaTimelineTransformer', () => {
                     },
                 },
                 codecOverrides,
+                containerOverrides,
             }),
         }
     }
@@ -279,6 +281,74 @@ describe('createDefaultMediaTimelineTransformer', () => {
         ).toEqual(['hevc'])
         // The override supersedes the browser check, which is not consulted.
         expect(capabilities.canPlayTypeMse).not.toHaveBeenCalled()
+    })
+
+    describe('containerOverrides', () => {
+        function createTimeline(): MediaTimeline {
+            return {
+                periods: [
+                    {
+                        startTime: 0,
+                        endTime: 100,
+                        qualities: [
+                            createQuality({
+                                contentType: 'video',
+                                mimeType: 'video/webm; codecs="vp09.00.10.08"',
+                                qualityId: 'webm',
+                            }),
+                            createQuality({
+                                contentType: 'video',
+                                mimeType: 'video/mp4; codecs="avc1.64001f"',
+                                qualityId: 'mp4',
+                            }),
+                        ],
+                    },
+                ],
+                minBufferTime: 2,
+                getAdBreaks: () => Promise.resolve([]),
+                getDuration: () => Promise.resolve(Infinity),
+            }
+        }
+
+        async function qualityIds(
+            codecOverrides: Record<string, 'allow' | 'deny'>,
+            containerOverrides: Record<string, 'allow' | 'deny'>
+        ): Promise<(string | null)[]> {
+            const result = await createDefaultMediaTimelineTransformer(
+                createDeps(
+                    createTimeline(),
+                    null,
+                    codecOverrides,
+                    false,
+                    containerOverrides
+                )
+            ).value
+            return result.periods[0].qualities.map((q) => q.metadata.qualityId)
+        }
+
+        it('denies a container even when the browser supports it', async () => {
+            capabilities.canPlayTypeMse.and.returnValue(true)
+            expect(await qualityIds({}, { 'video/webm': 'deny' })).toEqual([
+                'mp4',
+            ])
+        })
+
+        it('allows a container even when the browser reports it unsupported', async () => {
+            capabilities.canPlayTypeMse.and.callFake(
+                (type: string) => !type.startsWith('video/webm')
+            )
+            expect(await qualityIds({}, { 'video/webm': 'allow' })).toEqual([
+                'webm',
+                'mp4',
+            ])
+        })
+
+        it('lets a codec deny win over a container allow', async () => {
+            capabilities.canPlayTypeMse.and.returnValue(true)
+            expect(
+                await qualityIds({ vp09: 'deny' }, { 'video/webm': 'allow' })
+            ).toEqual(['mp4'])
+        })
     })
 
     it('filters out unsupported key systems', async () => {

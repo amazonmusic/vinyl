@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { mimeTypeEssence } from '../../util/media/containerOverrides'
 import {
     createLogPrefix,
     createTaskQueue,
@@ -215,6 +216,20 @@ export class SourceBufferControllerImpl
                     'source buffer must be initialized before setting timestamp offset'
                 )
             logDebug(this, 'timestampOffset:', timestampOffset.toFixed(4))
+            if (
+                mimeTypeEssence(this.mimeType) === 'video/mp2t' &&
+                this.mediaSourceController.readyState === 'open'
+            ) {
+                // MPEG-TS has no segment end, so the parser is still in
+                // PARSING_MEDIA_SEGMENT after an append, where the offset can't
+                // be set (Chromium). Reset it, keeping the append window that
+                // abort() also resets. abort() throws unless the MediaSource is
+                // open; ended, endOfStream() has already reset the parser.
+                const { appendWindowStart, appendWindowEnd } = sourceBuffer
+                sourceBuffer.abort()
+                sourceBuffer.appendWindowStart = appendWindowStart
+                sourceBuffer.appendWindowEnd = appendWindowEnd
+            }
             sourceBuffer.timestampOffset = timestampOffset
         })
     }
