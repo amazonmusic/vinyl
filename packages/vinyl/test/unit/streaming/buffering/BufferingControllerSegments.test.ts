@@ -11,6 +11,7 @@ import {
     MockSourceBufferController,
 } from '@amazon/vinyl/vinylTestUtil'
 import {
+    BACK_BUFFER_MARGIN,
     BufferingControllerImpl,
     type BufferingControllerImplOptions,
     type ChangeEvent,
@@ -78,17 +79,57 @@ function createInit(): ArrayBuffer {
 }
 
 /**
+ * The media times of the keyframes of the media segments created, for the
+ * simulated browser.
+ */
+const segmentKeyframes = new WeakMap<ArrayBuffer, readonly number[]>()
+
+/** Sample flags: a non-sync sample depending on others. */
+const NON_SYNC = 0x01010000
+
+/** The sample duration of fragments with keyframes, in seconds. */
+const SAMPLE_DURATION = 0.5
+
+/**
  * A media segment with one fragment covering `[start, end)` seconds of media
- * time, padded to `size` bytes.
+ * time, padded to `size` bytes. With `keyframes`, its samples are
+ * {@link SAMPLE_DURATION} long and sync samples only at those media times;
+ * otherwise it is one (sync) sample.
  */
 function createFragment(
     start: number,
     end: number,
     size = 0,
-    compositionOffset = 0
+    compositionOffset = 0,
+    keyframes?: readonly number[]
 ): ArrayBuffer {
     const tfdt = fullBox('tfdt', 0, uint32(Math.round(start * TIMESCALE)))
     const duration = Math.round((end - start) * TIMESCALE)
+    if (keyframes) {
+        // Durations and flags (0x100 | 0x400) per sample.
+        const count = Math.round((end - start) / SAMPLE_DURATION)
+        const samples = Array.from({ length: count }, (_, i) => [
+            SAMPLE_DURATION * TIMESCALE,
+            keyframes.some(
+                (k) => Math.abs(k - (start + i * SAMPLE_DURATION)) < 1e-6
+            )
+                ? 0
+                : NON_SYNC,
+        ]).flat()
+        const moof = box(
+            'moof',
+            box(
+                'traf',
+                fullBox('tfhd', 0, uint32(1)),
+                tfdt,
+                fullBox('trun', 0x500, uint32(count, ...samples))
+            )
+        )
+        const data = concat(moof, box('mdat', new Uint8Array(0)))
+            .buffer as ArrayBuffer
+        segmentKeyframes.set(data, keyframes)
+        return data
+    }
     // One sample, with its duration (flag 0x100) and, if any, its composition
     // time offset (flag 0x800) present.
     const trun = compositionOffset
@@ -103,8 +144,10 @@ function createFragment(
         box('traf', fullBox('tfhd', 0, uint32(1)), tfdt, trun)
     )
     const padding = Math.max(0, size - moof.length - 8)
-    return concat(moof, box('mdat', new Uint8Array(padding)))
+    const data = concat(moof, box('mdat', new Uint8Array(padding)))
         .buffer as ArrayBuffer
+    segmentKeyframes.set(data, [start + compositionOffset])
+    return data
 }
 
 /** A TS packet on `pid` whose payload is `payload`, stuffed to 188 bytes. */
@@ -128,8 +171,8 @@ function ptsBytes(seconds: number): number[] {
 }
 
 /**
- * An MPEG-TS segment of H.264 video (PID 0x100) with one PES packet per
- * second of media in `[start, end)`.
+ * An MPEG-TS segment of H.264 video (PID 0x100) with one PES packet, an IDR
+ * frame, per second of media in `[start, end)`.
  */
 function createTsSegment(start: number, end: number): ArrayBuffer {
     // prettier-ignore
@@ -157,10 +200,21 @@ function createTsSegment(start: number, end: number): ArrayBuffer {
                 0x80,
                 0x05,
                 ...ptsBytes(t),
+                // An IDR slice NAL unit.
+                0x00,
+                0x00,
+                0x01,
+                0x65,
+                0x88,
             ])
         )
     }
-    return concat(pat, pmt, ...pes).buffer as ArrayBuffer
+    const data = concat(pat, pmt, ...pes).buffer as ArrayBuffer
+    segmentKeyframes.set(
+        data,
+        Array.from({ length: Math.ceil(end - start) }, (_, i) => start + i)
+    )
+    return data
 }
 
 interface SegmentSpec {
@@ -173,6 +227,11 @@ interface SegmentSpec {
     readonly mpegTs?: boolean
     /** The samples' composition time offset, in seconds. */
     readonly compositionOffset?: number
+    /**
+     * The media times of its keyframes: the fragment has a sample every
+     * {@link SAMPLE_DURATION}, sync samples only at these.
+     */
+    readonly keyframes?: readonly number[]
     readonly mediaTimeOffset?: number
     readonly decoderId?: string
     readonly size?: number
@@ -192,6 +251,8 @@ describe('BufferingControllerImpl in segments mode', () => {
      * time range, in seconds (e.g. timing the parser doesn't model).
      */
     let presentationError: number
+    /** The presentation times of the buffered keyframes, ascending. */
+    let bufferedKeyframes: number[]
     const inits = new Map<string, ArrayBuffer>()
 
     const clock = useMockTime()
@@ -225,7 +286,8 @@ describe('BufferingControllerImpl in segments mode', () => {
                             spec.media[0],
                             spec.media[1],
                             spec.size,
-                            spec.compositionOffset
+                            spec.compositionOffset,
+                            spec.keyframes
                         )
                       : new ArrayBuffer(spec.size ?? 1),
                 timestampOffset: spec.start,
@@ -281,7 +343,8 @@ describe('BufferingControllerImpl in segments mode', () => {
      * Simulates a segments-mode source buffer: each append is buffered at the
      * timestamp offset plus its media timestamps, less `presentationError`. A
      * fragment (one keyframe) starting before the append window start (0) is
-     * dropped.
+     * dropped. A removal, as Chromium's, continues to the next keyframe: the
+     * frames decoded from what it removed.
      */
     function createSourceBufferController(): MockSourceBufferController {
         const controller = new MockSourceBufferController()
@@ -292,6 +355,17 @@ describe('BufferingControllerImpl in segments mode', () => {
         )
         controller.clear.and.callFake(() => {
             controller.buffered.clear()
+            bufferedKeyframes = []
+            return Promise.resolve()
+        })
+        controller.remove.and.callFake((start: number, end: number) => {
+            const next =
+                bufferedKeyframes.find((k) => k >= end) ??
+                Number.POSITIVE_INFINITY
+            controller.buffered.remove(start, next)
+            bufferedKeyframes = bufferedKeyframes.filter(
+                (k) => k < start || k >= next
+            )
             return Promise.resolve()
         })
         controller.appendInit.and.callFake((initData: ArrayBuffer) => {
@@ -308,11 +382,17 @@ describe('BufferingControllerImpl in segments mode', () => {
                     ? getMpegTsTimeRange(data)
                     : timing && getFragmentTimeRange(data, timing)
             const start = range && offset + range.start - presentationError
-            if (range && start! >= 0)
+            if (range && start! >= 0) {
                 controller.buffered.add(
                     start!,
                     offset + range.end - presentationError
                 )
+                const keyframes = segmentKeyframes.get(data) ?? []
+                bufferedKeyframes = [
+                    ...bufferedKeyframes,
+                    ...keyframes.map((k) => offset + k - presentationError),
+                ].sort((a, b) => a - b)
+            }
             return Promise.resolve()
         })
         return controller
@@ -339,6 +419,7 @@ describe('BufferingControllerImpl in segments mode', () => {
     beforeEach(() => {
         inits.clear()
         presentationError = 0
+        bufferedKeyframes = []
         mediaSourceController = new MockMediaSourceController()
         playbackController = new MockPlaybackController()
         segmentController = new MockSegmentController()
@@ -766,7 +847,31 @@ describe('BufferingControllerImpl in segments mode', () => {
         })
     })
 
+    it('ignores a sliver the browser leaves buffered', async () => {
+        setApproximateSegments(6, 10, 10)
+        playbackController.currentTime = 42
+        // Firefox leaves nanoseconds buffered at a changeType boundary.
+        sourceBufferController.buffered.add(10.007791, 10.0078)
+        await open()
+        expect(sourceBufferController.buffered.ranges).toEqual([
+            [10.007791, 10.0078],
+            [40, 50],
+        ])
+        await setTime(42.5)
+        expect(sourceBufferController.clear).not.toHaveBeenCalled()
+    })
+
     describe('a gap before the buffer', () => {
+        it('counts as buffered from the playhead when small', async () => {
+            // The browser presents the media 0.05 s later than placed.
+            presentationError = -0.05
+            setApproximateSegments(10, 2, 2)
+            await open()
+            // Up to the minimum buffer, not the whole stream.
+            expect(sourceBufferController.append).toHaveBeenCalledTimes(1)
+            expect(bufferingController.getBufferedTime()).toBeCloseTo(2.05, 6)
+        })
+
         it('is not cleared at the start of the media', async () => {
             setSegments([
                 { start: 0, end: 10, media: [0.05, 10], mediaTimeOffset: 0 },
@@ -820,6 +925,258 @@ describe('BufferingControllerImpl in segments mode', () => {
             sourceBufferController.buffered.add(5, 20)
             await setTime(1)
             expect(sourceBufferController.clear).toHaveBeenCalledTimes(1)
+        })
+    })
+
+    describe('back buffer', () => {
+        function useBackBuffer(backBuffer: number) {
+            bufferingController.dispose()
+            bufferingController = createBufferingController({ backBuffer })
+            bufferingController.activate()
+        }
+
+        /**
+         * 4 s segments from `start`, of `media` media time (DASH), with a
+         * keyframe every 2 s.
+         */
+        function setKeyframeSegments(count: number, start = 0, media = start) {
+            setSegments(
+                Array.from({ length: count }, (_, i) => ({
+                    start: start + i * 4,
+                    end: start + (i + 1) * 4,
+                    media: [media + i * 4, media + (i + 1) * 4] as const,
+                    mediaTimeOffset: start - media,
+                    keyframes: [media + i * 4, media + i * 4 + 2],
+                }))
+            )
+        }
+
+        /** The ends of the removals. */
+        function removalEnds(): number[] {
+            return sourceBufferController.remove.calls
+                .allArgs()
+                .map(([, end]) => end)
+        }
+
+        /**
+         * Expects the buffer to hold the keyframe at or before the playhead,
+         * and at least `backBuffer` before it from the keyframe at or before
+         * then.
+         */
+        function expectPlayable(backBuffer: number) {
+            const time = playbackController.currentTime
+            const [[start, end]] = sourceBufferController.buffered.ranges
+            expect(end).toBeGreaterThan(time)
+            const keyframe = (t: number) =>
+                bufferedKeyframes.filter((k) => k <= t).at(-1)
+            expect(keyframe(time))
+                .withContext(`a keyframe at or before ${time}`)
+                .toBeDefined()
+            const kept = keyframe(time - backBuffer)
+            expect(start)
+                .withContext(`the buffer start at ${time}`)
+                .toBeLessThanOrEqual(kept ?? keyframe(time)!)
+        }
+
+        it('keeps all the buffered media by default', async () => {
+            expect(bufferingController.options.backBuffer).toBe(
+                Number.POSITIVE_INFINITY
+            )
+            setKeyframeSegments(10)
+            await open()
+            for (let t = 1; t <= 36; t++) await setTime(t)
+            expect(sourceBufferController.remove).not.toHaveBeenCalled()
+            expect(sourceBufferController.buffered.ranges[0][0]).toBe(0)
+        })
+
+        for (const backBuffer of [0, 3, 7]) {
+            it(`keeps ${backBuffer} s from a keyframe behind the playhead`, async () => {
+                useBackBuffer(backBuffer)
+                setKeyframeSegments(10)
+                await open()
+                for (let t = 0.5; t <= 36; t += 0.5) {
+                    await setTime(t)
+                    expectPlayable(backBuffer)
+                }
+                expect(sourceBufferController.remove).toHaveBeenCalled()
+                // Each removal ends the margin before a keyframe.
+                for (const end of removalEnds()) {
+                    expect((end + BACK_BUFFER_MARGIN) % 2).toBeCloseTo(0, 6)
+                }
+                const [[start]] = sourceBufferController.buffered.ranges
+                expect(start).toBeGreaterThan(36 - backBuffer - 2 - 4)
+            })
+        }
+
+        it('removes at least a second at a time', async () => {
+            useBackBuffer(3)
+            setKeyframeSegments(10)
+            await open()
+            for (let t = 0.5; t <= 36; t += 0.5) await setTime(t)
+            const ends = removalEnds()
+            for (let i = 1; i < ends.length; i++) {
+                expect(ends[i] - ends[i - 1]).toBeGreaterThanOrEqual(1)
+            }
+        })
+
+        it('places keyframes where the browser buffers media earlier than computed', async () => {
+            // The browser presents the media 0.5 s earlier than placed.
+            presentationError = 0.5
+            useBackBuffer(0)
+            setKeyframeSegments(8, 10)
+            playbackController.currentTime = 10
+            await open()
+            for (let t = 10.5; t <= 36; t += 0.5) {
+                await setTime(t)
+                expectPlayable(0)
+            }
+            expect(sourceBufferController.remove).toHaveBeenCalled()
+            for (const end of removalEnds()) {
+                expect((end + BACK_BUFFER_MARGIN + 0.5) % 2).toBeCloseTo(0, 6)
+            }
+        })
+
+        it('does not remove into a segment starting mid-group', async () => {
+            useBackBuffer(0)
+            setSegments([
+                {
+                    start: 0,
+                    end: 4,
+                    media: [0, 4],
+                    mediaTimeOffset: 0,
+                    keyframes: [0, 2],
+                },
+                // Continues the group of frames from 2 s.
+                {
+                    start: 4,
+                    end: 8,
+                    media: [4, 8],
+                    mediaTimeOffset: 0,
+                    keyframes: [6],
+                },
+                {
+                    start: 8,
+                    end: 12,
+                    media: [8, 12],
+                    mediaTimeOffset: 0,
+                    keyframes: [8, 10],
+                },
+                {
+                    start: 12,
+                    end: 16,
+                    media: [12, 16],
+                    mediaTimeOffset: 0,
+                    keyframes: [12, 14],
+                },
+            ])
+            await open()
+            for (let t = 0.5; t < 8; t += 0.5) {
+                await setTime(t)
+                expectPlayable(0)
+            }
+            // The keyframes at 2 and 6 s aren't known to start their groups.
+            expect(removalEnds()).toEqual([])
+            for (let t = 8; t <= 15; t += 0.5) {
+                await setTime(t)
+                expectPlayable(0)
+            }
+            expect(removalEnds()).toEqual(
+                [8, 12].map((k) => k - BACK_BUFFER_MARGIN)
+            )
+        })
+
+        it('does not remove media whose keyframes are unknown', async () => {
+            useBackBuffer(0)
+            setApproximateSegments(10, 4, 4)
+            // Without timestamps (e.g. WebM), nothing is buffered by the
+            // simulation; the controller still must not remove.
+            segments.forEach((segment) => {
+                ;(segment as { data: ArrayBuffer }).data = new ArrayBuffer(1)
+            })
+            await open()
+            for (let t = 1; t <= 30; t++) await setTime(t)
+            expect(sourceBufferController.remove).not.toHaveBeenCalled()
+        })
+
+        it('removes natively appended MPEG-TS before an IDR frame', async () => {
+            useBackBuffer(2)
+            setSegments(
+                Array.from({ length: 6 }, (_, i) => ({
+                    start: i * 4,
+                    end: (i + 1) * 4,
+                    media: [100 + i * 4, 100 + (i + 1) * 4] as const,
+                    mpegTs: true,
+                }))
+            )
+            await open()
+            for (let t = 0.5; t <= 20; t += 0.5) {
+                await setTime(t)
+                expectPlayable(2)
+            }
+            expect(sourceBufferController.remove).toHaveBeenCalled()
+            for (const end of removalEnds()) {
+                expect((end + BACK_BUFFER_MARGIN) % 1).toBeCloseTo(0, 6)
+            }
+        })
+
+        it('forgets the keyframes of cleared media', async () => {
+            useBackBuffer(1)
+            setKeyframeSegments(10)
+            await open()
+            for (let t = 0.5; t <= 20; t += 0.5) await setTime(t)
+            const removals = sourceBufferController.remove.calls.count()
+            expect(removals).toBeGreaterThan(0)
+            // Seeks back before the buffer: it's cleared and buffered again.
+            await setTime(1)
+            await clock.tick(0)
+            expect(sourceBufferController.clear).toHaveBeenCalled()
+            expect(sourceBufferController.buffered.ranges[0][0]).toBe(0)
+            await setTime(1.5)
+            expect(sourceBufferController.remove.calls.count()).toBe(removals)
+            expectPlayable(1)
+        })
+
+        it('records keyframes ascending when the browser buffers a segment earlier', async () => {
+            useBackBuffer(0)
+            setKeyframeSegments(6)
+            await open()
+            // The next segment is buffered 2.5 s earlier than placed,
+            // overlapping the first: its keyframes supersede those after them.
+            presentationError = 2.5
+            await setTime(2)
+            expect(sourceBufferController.buffered.ranges).toEqual([[0, 5.5]])
+            presentationError = 0
+            for (let t = 2.5; t <= 9; t += 0.5) await setTime(t)
+            const ends = removalEnds()
+            expect(ends.length).toBeGreaterThan(0)
+            expect([...ends].sort((a, b) => a - b)).toEqual(ends)
+            // Not past the first segment's keyframe at 2 s before the
+            // earlier-buffered one at 1.5 s was removed.
+            expect(ends[0]).toBeCloseTo(1.5 - BACK_BUFFER_MARGIN, 6)
+        })
+
+        it('does not remove when the buffer was emptied', async () => {
+            useBackBuffer(0)
+            setKeyframeSegments(6)
+            await open()
+            for (let t = 0.5; t <= 3.5; t += 0.5) await setTime(t)
+            // The browser evicted everything.
+            sourceBufferController.buffered.clear()
+            await setTime(4.5)
+            expect(sourceBufferController.remove).not.toHaveBeenCalled()
+        })
+
+        it('does not remove once the media source has ended', async () => {
+            useBackBuffer(0)
+            setKeyframeSegments(3)
+            await open()
+            for (let t = 0.5; t <= 6; t += 0.5) await setTime(t)
+            const removals = sourceBufferController.remove.calls.count()
+            mediaSourceController.readyState = 'ended'
+            // A seek reopens buffering.
+            playbackController.dispatch('seeking', {})
+            for (let t = 6.5; t <= 11; t += 0.5) await setTime(t)
+            expect(sourceBufferController.remove.calls.count()).toBe(removals)
         })
     })
 

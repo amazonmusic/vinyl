@@ -419,6 +419,31 @@ const player = createVinylPlayer({
 With approximate manifest times, `'sequence'` mode shifts each track by its own
 error, so audio and video can go out of sync after a seek or quality switch.
 
+### Back Buffer
+
+By default, media behind the playhead stays buffered until the browser evicts it
+to make room. To bound it, set `backBuffer`, the seconds of media to keep behind
+the playhead:
+
+```typescript
+const player = createVinylPlayer({
+    streaming: {
+        buffering: {
+            backBuffer: 30, // default: Infinity
+        },
+    },
+})
+```
+
+Older media is removed as buffering continues. A removal always ends just before
+a keyframe at or before `backBuffer` seconds behind the playhead, and before
+every frame decoded from it (B-frames presented earlier included), so it never
+removes a frame playback needs. At least `backBuffer` seconds stay buffered,
+plus up to a keyframe interval and the time to the next segment append.
+Keyframes are read from fMP4 sample flags and, for MPEG-TS, from H.264 IDR and
+H.265 IRAP slices; media whose keyframes can't be read (WebM, or other MPEG-TS
+video codecs) isn't removed.
+
 ## Quality Information
 
 Amazon Vinyl provides access to media quality information for different content
