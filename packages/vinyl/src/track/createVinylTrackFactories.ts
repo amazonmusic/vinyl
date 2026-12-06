@@ -3,16 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { SourceObjectTrackLoadOptions } from './source/SourceObjectTrack'
+import type { SourceTrackLoadOptions } from './source/SourceTrack'
 import {
-    createSourceObjectTrackFactory,
-    type SourceObjectTrackDeps,
-    type SourceObjectTrackLoadOptions,
-} from './source/SourceObjectTrack'
-import {
-    createSourceTrackFactory,
-    type SourceTrackDeps,
-    type SourceTrackLoadOptions,
-} from './source/SourceTrack'
+    createSourceTrackFactories,
+    type SourceTrackFactoriesDeps,
+} from './source/createSourceTrackFactories'
 import type { TrackTypeId } from './Track'
 import type { TrackFactory } from './TrackFactory'
 import type { ReadonlyRecord } from '@amazon/vinyl-util'
@@ -29,8 +25,7 @@ import {
 
 export interface VinylTrackFactoryDeps
     extends
-        SourceTrackDeps,
-        SourceObjectTrackDeps,
+        SourceTrackFactoriesDeps,
         DashTrackFactoryDeps,
         HlsTrackFactoryDeps {}
 
@@ -46,8 +41,7 @@ export type VinylTrackLoadOptions =
  */
 export function createVinylTrackFactories(deps: VinylTrackFactoryDeps) {
     return {
-        src: createSourceTrackFactory(deps),
-        srcObject: createSourceObjectTrackFactory(deps),
+        ...createSourceTrackFactories(deps),
         dash: createDashTrackFactory(deps),
         hls: createHlsTrackFactory(deps),
     } as const satisfies ReadonlyRecord<

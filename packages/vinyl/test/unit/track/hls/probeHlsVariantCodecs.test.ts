@@ -10,6 +10,7 @@ import {
     withProbedHlsCodecs,
 } from '@amazon/vinyl'
 import type { HlsSegment, VariantStream } from '@amazon/vinyl-hls-parser'
+import { createTransmuxer } from '@amazon/vinyl-transmux'
 import { Abort, noop, requesterWithRetryRef } from '@amazon/vinyl-util'
 import { MockRequester, useMockLogger } from '@amazon/vinyl-util/testUtil'
 
@@ -31,7 +32,11 @@ function adtsSegment(frames = 2): ArrayBuffer {
 }
 
 describe('withProbedHlsCodecs', () => {
-    const deps = { requestInterceptor: noop, segmentRequestInit: undefined }
+    const deps = {
+        requestInterceptor: noop,
+        segmentRequestInit: undefined,
+        transmuxerFactory: createTransmuxer,
+    }
     let mockRequester: MockRequester
     let segments: HlsSegment[]
     let playlistBaseUrl: string | undefined
@@ -86,6 +91,13 @@ describe('withProbedHlsCodecs', () => {
         expect(new Headers(init?.headers).get('Range')).toBe(
             `bytes=0-${CODEC_PROBE_BYTES - 1}`
         )
+    })
+
+    it('leaves variants unprobed without a transmuxer', () => {
+        const provider = () => Promise.resolve(manifest([]))
+        expect(
+            withProbedHlsCodecs({ ...deps, transmuxerFactory: null }, provider)
+        ).toBe(provider)
     })
 
     it('resolves segments against the main playlist without a playlist URL', async () => {

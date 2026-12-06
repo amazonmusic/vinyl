@@ -50,8 +50,8 @@ import type {
 import type {
     DefaultVinylFactories,
     InferVinylOverrideDependencyType,
-    VinylDependencyOptions,
 } from './createVinylFactories'
+import type { VinylDependencyOptions } from './VinylDependencyOptions'
 import { createVinylFactories } from './createVinylFactories'
 import type { VinylDeps } from './VinylDeps'
 import type { Capabilities } from '../client/Capabilities'

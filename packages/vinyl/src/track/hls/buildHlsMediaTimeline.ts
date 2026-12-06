@@ -33,11 +33,14 @@ import {
 } from '../createSegmentDataProvider'
 import { hlsByteRangeToMediaRange } from './util/hlsByteRangeToMediaRange'
 import {
-    createTransmuxer,
     getMpegTsInitSegment,
     type Transmuxer,
     type TransmuxTrack,
 } from '@amazon/vinyl-transmux'
+import {
+    type TransmuxerFactory,
+    TransmuxerUnavailableError,
+} from './TransmuxerFactory'
 import type { ObservableValue } from '@amazon/vinyl-observable'
 import type { Capabilities } from '../../client/Capabilities'
 import type { VinylOptions } from '../../vinyl/VinylOptions'
@@ -63,6 +66,12 @@ export interface BuildHlsMediaTimelineDeps
      * transmuxed (see {@link VinylOptions.containerOverrides}).
      */
     readonly options: ObservableValue<Pick<VinylOptions, 'containerOverrides'>>
+
+    /**
+     * Transmuxes MPEG-TS and ADTS segments the platform doesn't append
+     * natively; null if the player was built without transmuxing.
+     */
+    readonly transmuxerFactory: TransmuxerFactory | null
 }
 
 /**
@@ -351,6 +360,8 @@ function createHlsQualityData(
             }
 
             // Otherwise transmux to fMP4.
+            const createTransmuxer = deps.transmuxerFactory
+            if (!createTransmuxer) throw new TransmuxerUnavailableError()
             const transmuxed = memoizeProvider(
                 deriveFrom(raw, (bytes) => {
                     if (!transmuxer) {
