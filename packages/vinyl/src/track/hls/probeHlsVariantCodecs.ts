@@ -4,7 +4,6 @@
  */
 
 import type { VariantStream } from '@amazon/vinyl-hls-parser'
-import { createTransmuxer } from '@amazon/vinyl-transmux'
 import {
     logWarn,
     type Maybe,
@@ -17,6 +16,15 @@ import {
 } from '../createSegmentDataProvider'
 import type { HlsManifestData } from './HlsManifestData'
 import type { HlsManifestProvider } from './createHlsManifestProvider'
+import type { TransmuxerFactory } from './TransmuxerFactory'
+
+export interface ProbeHlsCodecsDeps extends CreateSegmentDataProviderDeps {
+    /**
+     * Reads the codecs; null (a player built without transmuxing) leaves
+     * codec-less variants unprobed.
+     */
+    readonly transmuxerFactory: TransmuxerFactory | null
+}
 
 /**
  * The bytes of a variant's first segment fetched to read its codecs: enough
@@ -35,12 +43,14 @@ const logTarget = { logPrefix: 'HlsCodecProbe' }
  * variant (e.g. a bare media playlist, or a multivariant playlist that omits
  * the attribute) would be assumed audio-only, dropping the video of muxed TS.
  * Variants whose codecs can't be read (fMP4, encrypted, or a failed request)
- * are left unchanged.
+ * are left unchanged, as are all variants without a transmuxer to read them.
  */
 export function withProbedHlsCodecs(
-    deps: CreateSegmentDataProviderDeps,
+    deps: ProbeHlsCodecsDeps,
     provider: HlsManifestProvider
 ): HlsManifestProvider {
+    const createTransmuxer = deps.transmuxerFactory
+    if (!createTransmuxer) return provider
     return async (abort?: ReadonlyAbort): Promise<HlsManifestData> => {
         const data = await provider(abort)
         const { variants } = data.mainPlaylist
@@ -49,7 +59,13 @@ export function withProbedHlsCodecs(
             variants.map((variant) =>
                 variant.codecs
                     ? Promise.resolve(variant)
-                    : probeVariantCodecs(deps, data, variant, abort)
+                    : probeVariantCodecs(
+                          deps,
+                          createTransmuxer,
+                          data,
+                          variant,
+                          abort
+                      )
             )
         )
         return {
@@ -61,6 +77,7 @@ export function withProbedHlsCodecs(
 
 async function probeVariantCodecs(
     deps: CreateSegmentDataProviderDeps,
+    createTransmuxer: TransmuxerFactory,
     data: HlsManifestData,
     variant: VariantStream,
     abort: Maybe<ReadonlyAbort>

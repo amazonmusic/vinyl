@@ -15,10 +15,11 @@ import {
     defaultDrmKeySystemResolver,
     DrmKeySystem,
     type HlsManifestData,
+    TransmuxerUnavailableError,
 } from '@amazon/vinyl'
 import { Abort, noop } from '@amazon/vinyl-util'
 import { overrideGlobalInit } from '@amazon/vinyl-util/testUtil'
-import { getMpegTsInitSegment } from '@amazon/vinyl-transmux'
+import { createTransmuxer, getMpegTsInitSegment } from '@amazon/vinyl-transmux'
 import { data } from '@amazon/vinyl-observable'
 import {
     MockCapabilities,
@@ -80,6 +81,7 @@ describe('buildHlsMediaTimeline', () => {
         // MPEG-TS is transmuxed unless a test says the platform plays it.
         capabilities: { canPlayTypeMse: () => false },
         options: data({ containerOverrides: {} }),
+        transmuxerFactory: createTransmuxer,
     }
 
     it('builds a single-period timeline from HLS manifest', () => {
@@ -576,6 +578,21 @@ describe('buildHlsMediaTimeline', () => {
         })
     })
 
+    it('fails a segment that must be transmuxed without a transmuxer', async () => {
+        const variant = createVariant('v1.m3u8', 128000)
+        const playlist = {
+            targetDuration: 10,
+            segments: [{ duration: 10, uri: 'seg0.ts' }],
+        } as unknown as HlsMediaPlaylist
+        const timeline = buildHlsMediaTimeline(
+            { ...deps, transmuxerFactory: null },
+            createManifestData([variant], playlist)
+        )
+        await expectAsync(
+            timeline.periods[0].qualities[0].getSegment(5)
+        ).toBeRejectedWithError(TransmuxerUnavailableError)
+    })
+
     it('uses transmux path when no EXT-X-MAP is present', async () => {
         const variant = createVariant('v1.m3u8', 128000)
         const playlist = {
@@ -810,6 +827,20 @@ describe('buildHlsMediaTimeline', () => {
             )
             // The init and media data share one request.
             expect(fetchSpy).toHaveBeenCalledTimes(1)
+        })
+
+        it('appends MPEG-TS natively without a transmuxer', async () => {
+            const timeline = buildHlsMediaTimeline(
+                {
+                    ...deps,
+                    capabilities: { canPlayTypeMse: () => true },
+                    transmuxerFactory: null,
+                },
+                createTsManifestData([muxedVariant])
+            )
+            const segment =
+                (await timeline.periods[0].qualities[0].getSegment(5))!
+            expect(segment.quality.mimeType).toContain('video/mp2t')
         })
 
         it('gives natively appended MPEG-TS its own decoder, so a container change reinitializes', async () => {

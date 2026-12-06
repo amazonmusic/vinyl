@@ -46,8 +46,11 @@ import {
     type ManifestControllerImplDeps,
 } from '../../streaming/ManifestControllerImpl'
 import { createHlsManifestProvider } from './createHlsManifestProvider'
-import { withProbedHlsCodecs } from './probeHlsVariantCodecs'
-import type { CreateSegmentDataProviderDeps } from '../createSegmentDataProvider'
+import {
+    type ProbeHlsCodecsDeps,
+    withProbedHlsCodecs,
+} from './probeHlsVariantCodecs'
+import type { TransmuxerFactory } from './TransmuxerFactory'
 
 export interface HlsFactoryDeps {
     readonly options: ObservableValue<
@@ -87,6 +90,13 @@ export interface HlsFactoryDeps {
      * when the media timeline resolves.
      */
     readonly adController: AdController
+
+    /**
+     * Transmuxes MPEG-TS and ADTS segments the platform doesn't append
+     * natively. Absent or null (a player built without the `transmuxing`
+     * feature), HLS plays fMP4 and natively appended MPEG-TS only.
+     */
+    readonly transmuxerFactory?: TransmuxerFactory | null
 }
 
 export type HlsInitOptions = {
@@ -101,11 +111,13 @@ export function createHlsFactories(options: Maybe<HlsInitOptions>) {
                 // external, non-owned dependencies so disposing this track's
                 // container never disposes the shared player-level controllers.
                 ...externalDependencies(deps),
+                transmuxerFactory: (): TransmuxerFactory | null =>
+                    deps.transmuxerFactory ?? null,
 
                 baseContentTypesValue: createHlsContentTypesValue,
                 contentTypesValue: createAllowedContentTypesValue,
 
-                manifestProvider: (deps: CreateSegmentDataProviderDeps) =>
+                manifestProvider: (deps: ProbeHlsCodecsDeps) =>
                     withProbedHlsCodecs(
                         deps,
                         createHlsManifestProvider(loadOptions)

@@ -17,6 +17,7 @@ import {
     mockMediaPlaylist,
 } from '@amazon/vinyl/vinylTestUtil'
 import { createContainer } from '@amazon/vinyl-di'
+import { createTransmuxer } from '@amazon/vinyl-transmux'
 import {
     MockMediaSource,
     MockMediaSourceGlobal,
@@ -51,6 +52,28 @@ describe('createHlsFactories', () => {
         global.MediaSource = originalMediaSource
         global.ManagedMediaSource = originalManagedMediaSource
         MockMediaSourceGlobal.isTypeSupported.calls.reset()
+    })
+
+    it('has no transmuxer without a player-level one', () => {
+        const container = createContainer(
+            createHlsFactories(null)(hlsFactoryDeps)({
+                uri: 'https://example.com/main.m3u8',
+                type: 'hls',
+            })
+        )
+        expect(container.dependencies.transmuxerFactory).toBeNull()
+        container.dispose()
+    })
+
+    it("passes the player's transmuxer to the track", () => {
+        const container = createContainer(
+            createHlsFactories(null)({
+                ...hlsFactoryDeps,
+                transmuxerFactory: createTransmuxer,
+            })({ uri: 'https://example.com/main.m3u8', type: 'hls' })
+        )
+        expect(container.dependencies.transmuxerFactory).toBe(createTransmuxer)
+        container.dispose()
     })
 
     it('creates factories with external dependencies', () => {

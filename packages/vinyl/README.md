@@ -30,6 +30,18 @@ player.load({
 })
 ```
 
+To bundle only the track types you use, build the player instead:
+
+```typescript
+import { buildVinylPlayer, dashTracks } from '@amazon/vinyl'
+
+// 85 kB gzipped, rather than 121 kB for every feature.
+const player = buildVinylPlayer({ media }).with(dashTracks).build()
+```
+
+See [Building a Smaller Player](./docs/USAGE.md#building-a-smaller-player) for
+the features and their sizes.
+
 ## Documentation
 
 - [Usage Guide](./docs/USAGE.md) — installation, loading tracks, queueing,

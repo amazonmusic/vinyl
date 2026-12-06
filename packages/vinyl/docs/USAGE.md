@@ -17,6 +17,93 @@ import { createVinylPlayer } from '@amazon/vinyl'
 createVinylPlayer({ media: new Audio() })
 ```
 
+### Building a Smaller Player
+
+`createVinylPlayer` includes every feature, whether or not the application uses
+it. When only some are needed, `buildVinylPlayer` builds a player of just those,
+and the bundler tree-shakes the rest away:
+
+```typescript
+import { buildVinylPlayer, hlsTracks } from '@amazon/vinyl'
+
+const player = buildVinylPlayer({ media: new Audio() }).with(hlsTracks).build()
+
+player.load({ type: 'hls', uri: 'https://example.com/main.m3u8' })
+```
+
+`buildVinylPlayer` takes the same options as `createVinylPlayer`. Each `with`
+adds a feature, and `build` constructs the player. A built player always
+includes the core: playback, the track queue and preloading, `src` and
+`srcObject` tracks, DRM, ads, sidecar text tracks, ABR, and auto-reset. The
+optional features are:
+
+- `dashTracks`: the `dash` track type.
+- `hlsTracks`: the `hls` track type. It plays fMP4 segments, and MPEG-TS where
+  the browser appends it natively (Safari, Chromium).
+- `transmuxing`: converts MPEG-TS and packed audio (ADTS) to fMP4 in
+  WebAssembly, for HLS on browsers without native MPEG-TS (Firefox). It also
+  reads the codecs of variants that don't declare `CODECS`.
+
+Load options are typed by the features: the player above accepts `hls`, `src`,
+and `srcObject` tracks, so `player.load({ type: 'dash', ... })` is a type error.
+At runtime, loading a track type the player was built without throws a
+`ValidationError`.
+
+Without `transmuxing`, an HLS segment that has to be transmuxed fails the track
+with a `TransmuxerUnavailableError` (a `MediaUnsupportedError` with code
+`'transmux'`). This happens on browsers without native MPEG-TS, for packed
+audio, and when `containerOverrides` denies `video/mp2t`. Add `transmuxing` if
+your HLS streams aren't all fMP4 and you support those browsers:
+
+```typescript
+import { buildVinylPlayer, hlsTracks, transmuxing } from '@amazon/vinyl'
+
+const player = buildVinylPlayer({ media })
+    .with(hlsTracks)
+    .with(transmuxing)
+    .build()
+```
+
+#### Bundle sizes
+
+Minified bundle sizes for each set of features (esbuild, `minify`; gzip `-9`):
+
+| Player                                                           | Minified | Gzipped |
+| ---------------------------------------------------------------- | -------: | ------: |
+| `createVinylPlayer` (everything)                                 |   387 kB |  121 kB |
+| `buildVinylPlayer` with `dashTracks`, `hlsTracks`, `transmuxing` |   387 kB |  121 kB |
+| `buildVinylPlayer` with `dashTracks`, `hlsTracks`                |   299 kB |   91 kB |
+| `buildVinylPlayer` with `hlsTracks`, `transmuxing`               |   347 kB |  108 kB |
+| `buildVinylPlayer` with `dashTracks`                             |   280 kB |   85 kB |
+| `buildVinylPlayer` with `hlsTracks`                              |   259 kB |   78 kB |
+| `buildVinylPlayer` (core: `src` and `srcObject` only)            |   167 kB |   49 kB |
+
+`transmuxing` adds 88 kB, nearly all of it the embedded WebAssembly. On their
+own, `dashTracks` adds 113 kB to the core and `hlsTracks` 92 kB, but together
+they add only 132 kB, because they share the MSE streaming pipeline (buffering,
+ABR, segment scheduling).
+
+#### Dependency overrides
+
+`build` takes the same dependency factory overrides as `createVinylPlayer`'s
+second argument. They replace the core's or a feature's factories, and they are
+type-checked against the built player's dependencies:
+
+```typescript
+const player = buildVinylPlayer({ media })
+    .with(dashTracks)
+    .build({ adBreakResolver: () => adBreakResolver })
+```
+
+`factories()` returns the built dependency factories without creating a player,
+for composing them yourself. Builders are immutable: `with` returns a new
+builder, so a partly built one can be shared.
+
+A feature is a `VinylFeature`. It has optional `factories(options)`, which
+returns player-level dependency factories merged over the core's (later features
+win over earlier ones), and `trackFactories(deps)`, which returns track
+factories keyed by the track type they load.
+
 ## Loading Tracks
 
 Tracks are constructed as-needed from load configuration objects.

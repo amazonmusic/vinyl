@@ -26,8 +26,12 @@ resulting in smooth, responsive audio playback.
 Amazon Vinyl takes an opinionated, zero-runtime-dependency stance. By shedding
 any dependent frameworks or libraries, Amazon Vinyl bundles at about 400 kB (125
 kB gzipped), making it 50-90% smaller than alternatives, which improves
-performance, compatibility, and project longevity. Provided configuration can be
-tuned to optimize for low-memory or variable network-devices.
+performance, compatibility, and project longevity. A player built with only the
+features it needs is smaller still: 85 kB gzipped for DASH alone, 78 kB for HLS
+alone (see
+[Building a Smaller Player](./packages/vinyl/docs/USAGE.md#building-a-smaller-player)).
+Provided configuration can be tuned to optimize for low-memory or variable
+network-devices.
 
 ## Premium Quality
 
