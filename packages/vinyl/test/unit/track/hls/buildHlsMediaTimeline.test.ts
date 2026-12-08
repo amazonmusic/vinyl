@@ -31,6 +31,10 @@ import type {
     HlsMediaPlaylist,
     VariantStream,
 } from '@amazon/vinyl-hls-parser'
+import Spy = jasmine.Spy
+import any = jasmine.any
+import createSpy = jasmine.createSpy
+import objectContaining = jasmine.objectContaining
 
 describe('buildHlsMediaTimeline', () => {
     function createVariant(uri: string, bandwidth: number): VariantStream {
@@ -626,9 +630,9 @@ describe('buildHlsMediaTimeline', () => {
         expect(segment).not.toBeNull()
         // Call data and initData to cover the transmux function bodies
         const data = await segment!.data()
-        expect(data).toEqual(jasmine.any(ArrayBuffer))
+        expect(data).toEqual(any(ArrayBuffer))
         const initData = await segment!.initData()
-        expect(initData).toEqual(jasmine.any(ArrayBuffer))
+        expect(initData).toEqual(any(ArrayBuffer))
         // The init and media data come from one transmux of one request.
         expect(fetchSpy).toHaveBeenCalledTimes(1)
         fetchSpy.and.callThrough()
@@ -784,7 +788,7 @@ describe('buildHlsMediaTimeline', () => {
     })
 
     describe('MPEG-TS segments', () => {
-        let fetchSpy: jasmine.Spy
+        let fetchSpy: Spy
 
         beforeEach(() => {
             const segment = createMuxedTsSegment()
@@ -809,9 +813,8 @@ describe('buildHlsMediaTimeline', () => {
         }
 
         it('appends them natively when the platform plays MPEG-TS', async () => {
-            const canPlayTypeMse = jasmine
-                .createSpy('canPlayTypeMse')
-                .and.returnValue(true)
+            const canPlayTypeMse =
+                createSpy('canPlayTypeMse').and.returnValue(true)
             const segment = await getMuxedSegment({ canPlayTypeMse })
 
             const mimeType = 'video/mp2t; codecs="avc1.4d401f,mp4a.40.2"'
@@ -957,7 +960,7 @@ describe('buildHlsMediaTimeline', () => {
             await expectAsync(media).toBeRejected()
             await expectAsync(init).toBeRejected()
             // A later caller loads again.
-            expect(await segment.data()).toEqual(jasmine.any(ArrayBuffer))
+            expect(await segment.data()).toEqual(any(ArrayBuffer))
             expect(fetchSpy).toHaveBeenCalledTimes(2)
         })
 
@@ -974,9 +977,9 @@ describe('buildHlsMediaTimeline', () => {
         })
 
         describe('when transmuxed', () => {
-            let register: jasmine.Spy
+            let register: Spy
             beforeEach(() => {
-                register = jasmine.createSpy('register')
+                register = createSpy('register')
             })
             overrideGlobalInit(transmuxerRegistryRef, () => ({
                 register: (...args: unknown[]) => register(...args),
@@ -991,7 +994,7 @@ describe('buildHlsMediaTimeline', () => {
                 // One transmuxer, registered once.
                 expect(register).toHaveBeenCalledTimes(1)
                 const transmuxer = register.calls.argsFor(0)[1]
-                expect(transmuxer.dispose).toEqual(jasmine.any(Function))
+                expect(transmuxer.dispose).toEqual(any(Function))
             })
         })
 
@@ -1041,7 +1044,7 @@ describe('buildHlsMediaTimeline', () => {
             } as unknown as typeof FinalizationRegistry
             try {
                 expect(createTransmuxerRegistry()).not.toBeNull()
-                const dispose = jasmine.createSpy('dispose')
+                const dispose = createSpy('dispose')
                 finalize!({ dispose })
                 expect(dispose).toHaveBeenCalledOnceWith()
             } finally {
@@ -1278,7 +1281,7 @@ describe('buildHlsMediaTimeline', () => {
             )
         expect(initCall).toBeDefined()
         expect(initCall![1]?.headers).toEqual(
-            jasmine.objectContaining({ Range: 'bytes=0-499' })
+            objectContaining({ Range: 'bytes=0-499' })
         )
         fetchSpy.and.callThrough()
     })
