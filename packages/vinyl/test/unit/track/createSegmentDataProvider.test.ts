@@ -6,16 +6,20 @@
 import {
     createSegmentDataProvider,
     type CreateSegmentDataProviderDeps,
+    TRUNCATED_RESPONSE_ATTEMPTS,
 } from '@amazon/vinyl'
 import {
     Abort,
+    ErrorOrigin,
     networkMetricsController,
+    ReportableError,
     requesterWithRetryRef,
 } from '@amazon/vinyl-util'
 import {
     MockNetworkMetricsController,
     MockRequester,
     overrideGlobalInit,
+    useMockLogger,
 } from '@amazon/vinyl-util/testUtil'
 import { useMockTime } from '@amazon/vinyl-util/browserTestUtil'
 
@@ -372,6 +376,128 @@ describe('createSegmentDataProvider', () => {
                     responseStart: null,
                 })
             )
+        })
+    })
+
+    describe('when a partial response is shorter than the range', () => {
+        const logger = useMockLogger()
+
+        function partial(length: number, contentRange?: string): Response {
+            return new Response(new ArrayBuffer(length), {
+                status: 206,
+                headers: contentRange ? { 'Content-Range': contentRange } : {},
+            })
+        }
+
+        function rangeProvider(
+            options: { rangeMayExceedResource?: boolean } = {}
+        ) {
+            return createSegmentDataProvider(deps, {
+                url: 'https://example.com/seg0.mp4',
+                mediaRange: [100, 299],
+                reportDownlinkMetrics: false,
+                ...options,
+            })
+        }
+
+        /** The request init of each request, after the interceptor. */
+        function requestInits(): RequestInit[] {
+            return (deps.requestInterceptor as jasmine.Spy).calls
+                .allArgs()
+                .map(([params]) => params.init)
+        }
+
+        it('returns a partial response of the range length', async () => {
+            mockRequester.request.and.resolveTo(partial(200))
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(200)
+            expect(mockRequester.request).toHaveBeenCalledTimes(1)
+        })
+
+        it('requests it again, bypassing the HTTP cache', async () => {
+            mockRequester.request.and.returnValues(
+                Promise.resolve(partial(13)),
+                Promise.resolve(partial(200))
+            )
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(200)
+            const inits = requestInits()
+            expect(inits.length).toBe(2)
+            expect(inits[0].cache).toBeUndefined()
+            expect(inits[1].cache).toBe('no-store')
+            expect(inits[1].headers).toEqual(
+                objectContaining({ Range: 'bytes=100-299' })
+            )
+            expect(logger.value.warn).toHaveBeenCalledOnceWith(
+                any(Object),
+                jasmine.stringContaining('13 of 200 bytes')
+            )
+        })
+
+        it('fails after the last attempt', async () => {
+            mockRequester.request.and.callFake(() =>
+                Promise.resolve(partial(13))
+            )
+            await expectAsync(rangeProvider()()).toBeRejectedWith(
+                jasmine.objectContaining({
+                    origin: ErrorOrigin.SERVICE_EXTERNAL,
+                    message: jasmine.stringContaining(
+                        'segment response truncated: 13 of 200 bytes'
+                    ),
+                })
+            )
+            expect(mockRequester.request).toHaveBeenCalledTimes(
+                TRUNCATED_RESPONSE_ATTEMPTS
+            )
+            await expectAsync(rangeProvider()()).toBeRejectedWith(
+                any(ReportableError)
+            )
+        })
+
+        it('returns it when the server clipped the range at the end of the resource', async () => {
+            mockRequester.request.and.resolveTo(
+                partial(50, 'bytes 100-149/150')
+            )
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(50)
+            expect(mockRequester.request).toHaveBeenCalledTimes(1)
+        })
+
+        it('requests it again when its Content-Range is not at the end of the resource', async () => {
+            mockRequester.request.and.returnValues(
+                Promise.resolve(partial(50, 'bytes 100-149/1000')),
+                Promise.resolve(partial(200))
+            )
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(200)
+        })
+
+        it('returns it when the range may exceed the resource', async () => {
+            mockRequester.request.and.resolveTo(partial(13))
+            const result = await rangeProvider({
+                rangeMayExceedResource: true,
+            })()
+            expect(result.byteLength).toBe(13)
+            expect(mockRequester.request).toHaveBeenCalledTimes(1)
+        })
+
+        it('returns it for an open-ended range', async () => {
+            mockRequester.request.and.resolveTo(partial(13))
+            const result = await createSegmentDataProvider(deps, {
+                url: 'https://example.com/seg0.mp4',
+                mediaRange: [100, null],
+                reportDownlinkMetrics: false,
+            })()
+            expect(result.byteLength).toBe(13)
+        })
+
+        it('returns a full response from a server that ignores the range', async () => {
+            mockRequester.request.and.resolveTo(
+                new Response(new ArrayBuffer(13))
+            )
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(13)
+            expect(mockRequester.request).toHaveBeenCalledTimes(1)
         })
     })
 })
