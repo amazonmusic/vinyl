@@ -76,25 +76,34 @@ export function createSegmentDataProvider(
         : getByteRangeLength(options.mediaRange)
     return async (abort?: Maybe<ReadonlyAbort>) => {
         for (let attempt = 1; ; attempt++) {
-            const { arrayBuffer, status, contentRange } = await requestSegment(
+            const result = await requestSegment(
                 deps,
                 options,
                 attempt > 1,
                 abort
             )
+            const { arrayBuffer, response } = result
             if (
-                status !== 206 ||
+                response.status !== 206 ||
                 expectedLength == null ||
                 arrayBuffer.byteLength >= expectedLength ||
-                endsAtResourceEnd(contentRange, arrayBuffer.byteLength)
+                endsAtResourceEnd(
+                    response.headers.get('Content-Range'),
+                    arrayBuffer.byteLength
+                )
             ) {
                 return arrayBuffer
             }
             const message = `segment response truncated: ${arrayBuffer.byteLength} of ${expectedLength} bytes of ${options.url} (bytes=${stringifyByteRange(options.mediaRange!)})`
-            if (attempt >= TRUNCATED_RESPONSE_ATTEMPTS) {
+            const finalAttempt = attempt >= TRUNCATED_RESPONSE_ATTEMPTS
+            logWarn(
+                logTarget,
+                finalAttempt ? message : `${message}; requesting it again`,
+                getTruncationDiagnostics(result, attempt, expectedLength)
+            )
+            if (finalAttempt) {
                 throw new ReportableError(message, ErrorOrigin.SERVICE_EXTERNAL)
             }
-            logWarn(logTarget, `${message}; requesting it again`)
         }
     }
 }
@@ -128,11 +137,7 @@ async function requestSegment(
     options: CreateSegmentDataProviderOptions,
     bypassCache: boolean,
     abort: Maybe<ReadonlyAbort>
-): Promise<{
-    readonly arrayBuffer: ArrayBuffer
-    readonly status: number
-    readonly contentRange: string | null
-}> {
+): Promise<SegmentResponse> {
     const init: Mutable<RequestInitOptions> = {
         ...deps.segmentRequestInit,
     }
@@ -162,7 +167,7 @@ async function requestSegment(
     const contentEnd = Date.now()
 
     let responseStart: Timestamp | null = null
-    if ('getEntriesByName' in performance) {
+    if (typeof performance.getEntriesByName === 'function') {
         const lastRequest: any = last(
             performance.getEntriesByName(params.input)
         )
@@ -192,7 +197,131 @@ async function requestSegment(
     }
     return {
         arrayBuffer,
-        status: response.status,
-        contentRange: response.headers.get('Content-Range'),
+        response,
+        url: options.url,
+        // The interceptor may have replaced it.
+        init: params.init,
+        requestStart,
+        contentEnd,
     }
+}
+
+interface SegmentResponse {
+    readonly arrayBuffer: ArrayBuffer
+    readonly response: Response
+    /**
+     * The requested URL.
+     */
+    readonly url: string
+    /**
+     * The request init sent, after the request interceptor.
+     */
+    readonly init: RequestInitOptions
+    /**
+     * When the request started and its body was read (epoch ms).
+     */
+    readonly requestStart: Timestamp
+    readonly contentEnd: Timestamp
+}
+
+/**
+ * The response headers that tell where a truncated response came from: the
+ * declared range and length, and the CDN's cache state.
+ */
+const DIAGNOSTIC_HEADERS = [
+    'Content-Range',
+    'Content-Length',
+    'Content-Type',
+    'Cache-Control',
+    'Age',
+    'Date',
+    'ETag',
+    'Last-Modified',
+    'Via',
+    'X-Cache',
+    'X-Amz-Cf-Pop',
+    'X-Amz-Cf-Id',
+] as const
+
+/**
+ * Describes a truncated segment response, to tell whether the request, the
+ * CDN or the browser's HTTP cache produced it. Its Resource Timing entries
+ * (those of its URL within the request) show a browser cache hit:
+ * `deliveryType` 'cache' (Chromium), or a `transferSize` of 0 or only the
+ * headers' size with a nonzero `encodedBodySize`. Requests of other ranges
+ * of the URL at the same time have entries in the window too.
+ */
+function getTruncationDiagnostics(
+    {
+        arrayBuffer,
+        response,
+        url,
+        init,
+        requestStart,
+        contentEnd,
+    }: SegmentResponse,
+    attempt: number,
+    expectedLength: number
+): Record<string, unknown> {
+    const headers: Record<string, string | null> = {}
+    for (const name of DIAGNOSTIC_HEADERS) {
+        headers[name] = response.headers.get(name)
+    }
+    return {
+        attempt,
+        receivedBytes: arrayBuffer.byteLength,
+        expectedBytes: expectedLength,
+        request: {
+            range: new Headers(init.headers).get('Range'),
+            cache: init.cache ?? 'default',
+        },
+        response: {
+            url: response.url,
+            status: response.status,
+            statusText: response.statusText,
+            type: response.type,
+            redirected: response.redirected,
+            headers,
+        },
+        requestStart,
+        contentEnd,
+        resourceTimings: getResourceTimings(
+            response.url || url,
+            requestStart,
+            contentEnd
+        ),
+    }
+}
+
+/**
+ * The Resource Timing entries of `url` that started and ended within the
+ * request (epoch ms).
+ */
+function getResourceTimings(
+    url: string,
+    requestStart: Timestamp,
+    contentEnd: Timestamp
+): Record<string, unknown>[] {
+    if (typeof performance.getEntriesByName !== 'function') return []
+    const start = requestStart - performance.timeOrigin
+    const end = contentEnd - performance.timeOrigin
+    return (performance.getEntriesByName(url) as PerformanceResourceTiming[])
+        .filter(
+            // A millisecond's slack: Date.now() and the high-resolution
+            // timeline round differently.
+            (entry) =>
+                entry.startTime >= start - 1 && entry.responseEnd <= end + 1
+        )
+        .map((entry) => ({
+            startTime: entry.startTime,
+            responseStart: entry.responseStart,
+            responseEnd: entry.responseEnd,
+            transferSize: entry.transferSize,
+            encodedBodySize: entry.encodedBodySize,
+            decodedBodySize: entry.decodedBodySize,
+            deliveryType: (entry as { deliveryType?: string }).deliveryType,
+            responseStatus: (entry as { responseStatus?: number })
+                .responseStatus,
+            nextHopProtocol: entry.nextHopProtocol,
+        }))
 }
