@@ -26,6 +26,9 @@ import { useMockTime } from '@amazon/vinyl-util/browserTestUtil'
 import createSpy = jasmine.createSpy
 import any = jasmine.any
 import objectContaining = jasmine.objectContaining
+import Spy = jasmine.Spy
+import stringContaining = jasmine.stringContaining
+import stringMatching = jasmine.stringMatching
 
 describe('createSegmentDataProvider', () => {
     let mockRequester: MockRequester
@@ -78,7 +81,7 @@ describe('createSegmentDataProvider', () => {
                 reportDownlinkMetrics: false,
             })
             await provider()
-            const interceptorCall = deps.requestInterceptor as jasmine.Spy
+            const interceptorCall = deps.requestInterceptor as Spy
             const params = interceptorCall.calls.argsFor(0)[0]
             expect(params.init.headers).toEqual(
                 objectContaining({ Range: 'bytes=100-299' })
@@ -93,7 +96,7 @@ describe('createSegmentDataProvider', () => {
                 reportDownlinkMetrics: false,
             })
             await provider()
-            const interceptorCall = deps.requestInterceptor as jasmine.Spy
+            const interceptorCall = deps.requestInterceptor as Spy
             const params = interceptorCall.calls.argsFor(0)[0]
             expect(params.init.headers).toBeUndefined()
         })
@@ -119,7 +122,7 @@ describe('createSegmentDataProvider', () => {
                 reportDownlinkMetrics: false,
             })
             await provider()
-            const interceptorCall = deps.requestInterceptor as jasmine.Spy
+            const interceptorCall = deps.requestInterceptor as Spy
             const params = interceptorCall.calls.argsFor(0)[0]
             expect(params.init.headers).toEqual(
                 objectContaining({ 'X-Custom': 'value' })
@@ -137,7 +140,7 @@ describe('createSegmentDataProvider', () => {
                 reportDownlinkMetrics: false,
             })
             await provider()
-            const interceptorCall = deps.requestInterceptor as jasmine.Spy
+            const interceptorCall = deps.requestInterceptor as Spy
             const params = interceptorCall.calls.argsFor(0)[0]
             expect(params.init.headers).toEqual({
                 'X-Custom': 'value',
@@ -158,7 +161,7 @@ describe('createSegmentDataProvider', () => {
                 reportDownlinkMetrics: false,
             })
             await provider()
-            const interceptorCall = deps.requestInterceptor as jasmine.Spy
+            const interceptorCall = deps.requestInterceptor as Spy
             const params = interceptorCall.calls.argsFor(0)[0]
             expect(params.init.headers).toEqual(
                 objectContaining({ Range: 'bytes=0-99' })
@@ -178,7 +181,7 @@ describe('createSegmentDataProvider', () => {
                 reportDownlinkMetrics: false,
             })
             await provider()
-            const interceptorCall = deps.requestInterceptor as jasmine.Spy
+            const interceptorCall = deps.requestInterceptor as Spy
             const params = interceptorCall.calls.argsFor(0)[0]
             expect(params.init.headers).toEqual(
                 objectContaining({
@@ -201,7 +204,7 @@ describe('createSegmentDataProvider', () => {
                 reportDownlinkMetrics: false,
             })
             await provider()
-            const interceptorCall = deps.requestInterceptor as jasmine.Spy
+            const interceptorCall = deps.requestInterceptor as Spy
             const params = interceptorCall.calls.argsFor(0)[0]
             expect(params.init.headers).toEqual(
                 objectContaining({
@@ -402,7 +405,7 @@ describe('createSegmentDataProvider', () => {
 
         /** The request init of each request, after the interceptor. */
         function requestInits(): RequestInit[] {
-            return (deps.requestInterceptor as jasmine.Spy).calls
+            return (deps.requestInterceptor as Spy).calls
                 .allArgs()
                 .map(([params]) => params.init)
         }
@@ -430,7 +433,8 @@ describe('createSegmentDataProvider', () => {
             )
             expect(logger.value.warn).toHaveBeenCalledOnceWith(
                 any(Object),
-                jasmine.stringContaining('13 of 200 bytes')
+                stringMatching(/13 of 200 bytes.*requesting it again$/),
+                objectContaining({ attempt: 1 })
             )
         })
 
@@ -439,9 +443,9 @@ describe('createSegmentDataProvider', () => {
                 Promise.resolve(partial(13))
             )
             await expectAsync(rangeProvider()()).toBeRejectedWith(
-                jasmine.objectContaining({
+                objectContaining({
                     origin: ErrorOrigin.SERVICE_EXTERNAL,
-                    message: jasmine.stringContaining(
+                    message: stringContaining(
                         'segment response truncated: 13 of 200 bytes'
                     ),
                 })
@@ -449,9 +453,97 @@ describe('createSegmentDataProvider', () => {
             expect(mockRequester.request).toHaveBeenCalledTimes(
                 TRUNCATED_RESPONSE_ATTEMPTS
             )
+            expect(logger.value.warn).toHaveBeenCalledTimes(
+                TRUNCATED_RESPONSE_ATTEMPTS
+            )
+            const [, finalMessage, finalDiagnostics] =
+                logger.value.warn.calls.mostRecent().args
+            expect(finalMessage).not.toContain('requesting it again')
+            expect(finalDiagnostics).toEqual(
+                objectContaining({ attempt: TRUNCATED_RESPONSE_ATTEMPTS })
+            )
             await expectAsync(rangeProvider()()).toBeRejectedWith(
                 any(ReportableError)
             )
+        })
+
+        it('logs where the truncated response came from', async () => {
+            const now = Date.now() - performance.timeOrigin
+            const entry = (startTime: number) => ({
+                startTime,
+                responseStart: startTime,
+                responseEnd: startTime,
+                transferSize: 0,
+                encodedBodySize: 13,
+                decodedBodySize: 13,
+                deliveryType: 'cache',
+                responseStatus: 206,
+                nextHopProtocol: 'h2',
+            })
+            spyOn(performance, 'getEntriesByName').and.returnValue([
+                // Before the request: not its entry.
+                entry(now - 100),
+                entry(now),
+            ] as unknown as PerformanceEntryList)
+            mockRequester.request.and.returnValues(
+                Promise.resolve(
+                    new Response(new ArrayBuffer(13), {
+                        status: 206,
+                        statusText: 'Partial Content',
+                        headers: {
+                            'Content-Range': 'bytes 100-112/1000',
+                            'Content-Length': '13',
+                            'X-Cache': 'Hit from cloudfront',
+                            Age: '42',
+                        },
+                    })
+                ),
+                Promise.resolve(partial(200))
+            )
+            await rangeProvider()()
+            const [, , diagnostics] = logger.value.warn.calls.mostRecent().args
+            expect(diagnostics).toEqual({
+                attempt: 1,
+                receivedBytes: 13,
+                expectedBytes: 200,
+                request: { range: 'bytes=100-299', cache: 'default' },
+                response: {
+                    url: '',
+                    status: 206,
+                    statusText: 'Partial Content',
+                    type: 'default',
+                    redirected: false,
+                    headers: objectContaining({
+                        'Content-Range': 'bytes 100-112/1000',
+                        'Content-Length': '13',
+                        'X-Cache': 'Hit from cloudfront',
+                        Age: '42',
+                        Via: null,
+                    }),
+                },
+                requestStart: any(Number),
+                contentEnd: any(Number),
+                resourceTimings: [entry(now)],
+            })
+            expect(performance.getEntriesByName).toHaveBeenCalledWith(
+                'https://example.com/seg0.mp4'
+            )
+        })
+
+        it('logs no resource timings without the Resource Timing API', async () => {
+            const getEntriesByName = performance.getEntriesByName
+            ;(performance as any).getEntriesByName = undefined
+            try {
+                mockRequester.request.and.returnValues(
+                    Promise.resolve(partial(13)),
+                    Promise.resolve(partial(200))
+                )
+                await rangeProvider()()
+            } finally {
+                performance.getEntriesByName = getEntriesByName
+            }
+            const [, , diagnostics] = logger.value.warn.calls.mostRecent().args
+            expect(diagnostics.resourceTimings).toEqual([])
         })
 
         it('returns it when the server clipped the range at the end of the resource', async () => {
