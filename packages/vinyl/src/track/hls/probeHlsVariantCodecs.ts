@@ -103,6 +103,8 @@ async function probeVariantCodecs(
         const bytes = await createSegmentDataProvider(deps, {
             url: resolveUrl(segment.uri, playlistBaseUrl),
             mediaRange: [start, end],
+            // The probe may be longer than the segment.
+            rangeMayExceedResource: true,
             reportDownlinkMetrics: false,
         })(abort)
         // A server that ignores the Range header returns the whole segment;

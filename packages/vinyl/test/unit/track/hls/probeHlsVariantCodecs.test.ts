@@ -100,6 +100,15 @@ describe('withProbedHlsCodecs', () => {
         ).toBe(provider)
     })
 
+    it('reads a segment shorter than the probe from one partial response', async () => {
+        mockRequester.request.and.callFake(() =>
+            Promise.resolve(new Response(adtsSegment(), { status: 206 }))
+        )
+        const data = await probe([{ bandwidth: 1, uri: 'v/playlist.m3u8' }])
+        expect(data.mainPlaylist.variants[0].codecs).toBe('mp4a.40.2')
+        expect(mockRequester.request).toHaveBeenCalledTimes(1)
+    })
+
     it('resolves segments against the main playlist without a playlist URL', async () => {
         playlistBaseUrl = undefined
         await probe([{ bandwidth: 1, uri: 'v/playlist.m3u8' }])
