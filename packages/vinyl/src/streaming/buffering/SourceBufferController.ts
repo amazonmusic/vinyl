@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { mimeTypeEssence } from '../../util/media/containerOverrides'
 import {
     createLogPrefix,
     createTaskQueue,
@@ -156,6 +155,8 @@ export class SourceBufferControllerImpl
 
     async appendInit(data: ArrayBuffer, mimeType: string): Promise<void> {
         return this.queue.enqueue(async (abort) => {
+            // An init segment appended mid-segment would be parsed as media.
+            if (this.sourceBuffer) this.resetParser(this.sourceBuffer)
             if (this.mimeType !== mimeType) {
                 if (this.sourceBuffer && 'changeType' in this.sourceBuffer) {
                     // There is an existing source buffer and its mime type can be changed.
@@ -216,20 +217,7 @@ export class SourceBufferControllerImpl
                     'source buffer must be initialized before setting timestamp offset'
                 )
             logDebug(this, 'timestampOffset:', timestampOffset.toFixed(4))
-            if (
-                mimeTypeEssence(this.mimeType) === 'video/mp2t' &&
-                this.mediaSourceController.readyState === 'open'
-            ) {
-                // MPEG-TS has no segment end, so the parser is still in
-                // PARSING_MEDIA_SEGMENT after an append, where the offset can't
-                // be set (Chromium). Reset it, keeping the append window that
-                // abort() also resets. abort() throws unless the MediaSource is
-                // open; ended, endOfStream() has already reset the parser.
-                const { appendWindowStart, appendWindowEnd } = sourceBuffer
-                sourceBuffer.abort()
-                sourceBuffer.appendWindowStart = appendWindowStart
-                sourceBuffer.appendWindowEnd = appendWindowEnd
-            }
+            this.resetParser(sourceBuffer)
             sourceBuffer.timestampOffset = timestampOffset
         })
     }
@@ -274,6 +262,28 @@ export class SourceBufferControllerImpl
                 logDebug(this, 'removed, new buffered:', this.buffered)
             }
         })
+    }
+
+    /**
+     * Resets the segment parser so the next append starts a new segment, as
+     * Shaka Player does before changing timestampOffset.
+     *
+     * An append can end mid-segment: MPEG-TS has no segment end, and
+     * BufferingController appends large segments in chunks, so clearing the
+     * buffer or seeking can abandon a segment partway. The parser then stays in
+     * PARSING_MEDIA_SEGMENT, where setting timestampOffset throws an
+     * InvalidStateError and an init segment would be parsed as media.
+     *
+     * abort() also resets the append window, so it's kept. abort() throws
+     * unless the MediaSource is open; ended, endOfStream() has already reset
+     * the parser.
+     */
+    private resetParser(sourceBuffer: SourceBuffer) {
+        if (this.mediaSourceController.readyState !== 'open') return
+        const { appendWindowStart, appendWindowEnd } = sourceBuffer
+        sourceBuffer.abort()
+        sourceBuffer.appendWindowStart = appendWindowStart
+        sourceBuffer.appendWindowEnd = appendWindowEnd
     }
 
     /**
