@@ -10,6 +10,7 @@ import {
     vinylDefaultTscOptions,
 } from '@amazon/vinyl-build-utils'
 import packageJson from '../package.json' with { type: 'json' }
+import { configureRangeTestRoute } from './rangeTestRoute.ts'
 
 const tsc = tscPlugin(vinylDefaultTscOptions)
 
@@ -31,5 +32,6 @@ buildVinylPackage({
         http: { port: 9000 },
         staticDir: './dist/test',
         addressInUseAutoIncrement: true,
+        configure: configureRangeTestRoute,
     },
 })

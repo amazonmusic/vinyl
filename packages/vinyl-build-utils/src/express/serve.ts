@@ -33,9 +33,16 @@ export interface ServerOptions extends ServerHostOptions {
     readonly proxy?: {
         readonly [key: string]: ProxyOptions
     }
+
+    /**
+     * Adds routes to the app, before the static files.
+     */
+    readonly configure?: (app: Express) => void
 }
 
 export function configureExpress(app: Express, config: ServerOptions) {
+    config.configure?.(app)
+
     // Serve static files. These are copied to dist in build.ts.
     app.use(expressStatic(config.staticDir))
 
