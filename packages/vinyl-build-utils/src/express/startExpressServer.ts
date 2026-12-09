@@ -48,6 +48,15 @@ export interface ServerHostOptions {
         | null
 
     /**
+     * The address to listen on.
+     * Default: '127.0.0.1', reachable from this machine only (which includes
+     * a BrowserStack Local tunnel). The server has no authentication, so only
+     * widen it (e.g. '0.0.0.0', to test from other devices on the network) on
+     * a network you trust.
+     */
+    readonly host?: string
+
+    /**
      * If true, when the address is in use, auto increment and try again.
      * Default: false
      */
@@ -102,6 +111,11 @@ export interface CreateServerDeps {
 const MAX_ADDRESS_IN_USE_ATTEMPTS = 10
 
 /**
+ * The default address to listen on: this machine only.
+ */
+const DEFAULT_HOST = '127.0.0.1'
+
+/**
  * Creates a server for the given express application and settings.
  * Returns a handle for closing.
  */
@@ -118,6 +132,7 @@ export async function startExpressServer(
     const maxPortAttempts = options.addressInUseAutoIncrement
         ? MAX_ADDRESS_IN_USE_ATTEMPTS
         : 1
+    const host = options.host ?? DEFAULT_HOST
 
     if (https) {
         // HTTPS
@@ -132,6 +147,7 @@ export async function startExpressServer(
         const port = await listenWithAddressIncrement(
             httpsServer,
             startingPort,
+            host,
             maxPortAttempts
         )
         httpsDetails = {
@@ -155,6 +171,7 @@ export async function startExpressServer(
             port = await listenWithAddressIncrement(
                 httpServer,
                 startingPort,
+                host,
                 maxPortAttempts
             )
         } catch (error) {
@@ -182,13 +199,17 @@ export async function startExpressServer(
 /**
  * Promisifies the server listen callback.
  */
-function listen(server: nodeHttp.Server, port: number): Promise<void> {
+function listen(
+    server: nodeHttp.Server,
+    port: number,
+    host: string
+): Promise<void> {
     return new Promise((resolve, reject) => {
         const errorHandler = (error: Error) => {
             reject(error)
         }
         server.on('error', errorHandler)
-        server.listen(port, () => {
+        server.listen(port, host, () => {
             server.removeListener('error', errorHandler)
             resolve()
         })
@@ -198,12 +219,13 @@ function listen(server: nodeHttp.Server, port: number): Promise<void> {
 async function listenWithAddressIncrement(
     server: nodeHttp.Server,
     startPort: number,
+    host: string,
     maxAttempts: number
 ): Promise<number> {
     for (let i = 0; i < maxAttempts; i++) {
         const port = startPort + i
         try {
-            await listen(server, port)
+            await listen(server, port, host)
             return port
         } catch (error: any) {
             if (i < maxAttempts - 1 && isAddressInUseError(error)) {
