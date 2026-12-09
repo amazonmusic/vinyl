@@ -13,6 +13,7 @@ import type {
     Timestamp,
 } from '@amazon/vinyl-util'
 import {
+    AbortError,
     ErrorOrigin,
     getHostname,
     last,
@@ -57,15 +58,31 @@ const logTarget = { logPrefix: 'SegmentData' }
 export const TRUNCATED_RESPONSE_ATTEMPTS = 3
 
 /**
+ * The message of a truncated segment response's warnings and error. Constant,
+ * so reports group; the details are in the warning's diagnostics.
+ */
+export const TRUNCATED_RESPONSE_MESSAGE = 'segment response truncated'
+
+/**
  * Creates a provider of a segment's bytes: the `mediaRange` of `url`, or all
  * of it.
  *
- * A partial (206) response must have the requested range's length. A shorter
- * body (e.g. a browser cache serving part of a range: appended, the partial
- * media segment leaves the SourceBuffer mid-parse, failing the next append)
- * is requested again bypassing the HTTP cache, up to
- * {@link TRUNCATED_RESPONSE_ATTEMPTS} times, then fails. A full (200) response
- * from a server that ignores the Range header is returned as is.
+ * A partial (206) response must have the requested range's length. Chromium's
+ * HTTP cache can return a shorter body, under headers (Content-Range and
+ * Content-Length) for the whole range: it answers a range request from the
+ * part of the resource it has cached and fetches the rest, and if that fetch
+ * doesn't return the 206 it expects (e.g. a 200, because the resource's ETag
+ * changed or the server ignored the range), it ends the response after the
+ * cached part. A partial cache entry is left by any read that stops early,
+ * such as an aborted segment request. Appended, the partial media segment
+ * left the SourceBuffer mid-parse.
+ *
+ * So a shorter body is requested again bypassing the HTTP cache, up to
+ * {@link TRUNCATED_RESPONSE_ATTEMPTS} times, then fails. It's accepted when a
+ * readable Content-Range shows the range clipped at the end of the resource,
+ * or, when Content-Range is unreadable (cross-origin and not exposed), from a
+ * request that bypassed the cache. A full (200) response from a server that
+ * ignores the Range header is returned as is.
  */
 export function createSegmentDataProvider(
     deps: CreateSegmentDataProviderDeps,
@@ -76,52 +93,84 @@ export function createSegmentDataProvider(
         : getByteRangeLength(options.mediaRange)
     return async (abort?: Maybe<ReadonlyAbort>) => {
         for (let attempt = 1; ; attempt++) {
+            const bypassedCache = attempt > 1
             const result = await requestSegment(
                 deps,
                 options,
-                attempt > 1,
+                bypassedCache,
                 abort
             )
-            const { arrayBuffer, response } = result
             if (
-                response.status !== 206 ||
                 expectedLength == null ||
-                arrayBuffer.byteLength >= expectedLength ||
-                endsAtResourceEnd(
-                    response.headers.get('Content-Range'),
-                    arrayBuffer.byteLength
+                !isTruncated(
+                    result.response,
+                    result.arrayBuffer.byteLength,
+                    expectedLength,
+                    options.mediaRange![0],
+                    bypassedCache
                 )
             ) {
-                return arrayBuffer
+                return result.arrayBuffer
             }
-            const message = `segment response truncated: ${arrayBuffer.byteLength} of ${expectedLength} bytes of ${options.url} (bytes=${stringifyByteRange(options.mediaRange!)})`
+            // The body was read after an abort (it no longer reaches the
+            // read); the caller has moved on, so don't log or fail loudly.
+            if (abort?.aborted()) throw new AbortError()
             const finalAttempt = attempt >= TRUNCATED_RESPONSE_ATTEMPTS
             logWarn(
                 logTarget,
-                finalAttempt ? message : `${message}; requesting it again`,
+                finalAttempt
+                    ? TRUNCATED_RESPONSE_MESSAGE
+                    : `${TRUNCATED_RESPONSE_MESSAGE}; requesting it again`,
                 getTruncationDiagnostics(result, attempt, expectedLength)
             )
             if (finalAttempt) {
-                throw new ReportableError(message, ErrorOrigin.SERVICE_EXTERNAL)
+                // These attempts bypassed the cache: the server sent it.
+                throw new ReportableError(
+                    TRUNCATED_RESPONSE_MESSAGE,
+                    ErrorOrigin.SERVICE_EXTERNAL
+                )
             }
         }
     }
 }
 
 /**
- * True if a `Content-Range` header (readable cross-origin only when exposed)
- * declares a range of `length` bytes ending at the end of the resource: the
- * server clipped the requested range to the resource.
+ * True if a partial response's body of `length` bytes is shorter than the
+ * `expectedLength` of the range requested from `rangeStart`.
  */
-function endsAtResourceEnd(
-    contentRange: string | null,
+function isTruncated(
+    response: Response,
+    length: number,
+    expectedLength: number,
+    rangeStart: number,
+    bypassedCache: boolean
+): boolean {
+    if (response.status !== 206 || length >= expectedLength) return false
+    // Readable cross-origin only when exposed.
+    const contentRange = response.headers.get('Content-Range')
+    // Without it, a range clipped at the end of the resource can't be told
+    // apart; trust a response from the server rather than the cache.
+    if (contentRange == null) return !bypassedCache
+    return !isClippedAtResourceEnd(contentRange, rangeStart, length)
+}
+
+/**
+ * True if `contentRange` declares the range from `rangeStart`, `length` bytes
+ * long and ending at the end of the resource: the server clipped the
+ * requested range to the resource. (A truncating cache declares the whole
+ * range instead.)
+ */
+function isClippedAtResourceEnd(
+    contentRange: string,
+    rangeStart: number,
     length: number
 ): boolean {
-    const match =
-        contentRange && /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange)
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange)
     if (!match) return false
     const [, start, end, size] = match.map(Number)
-    return end === size - 1 && end - start + 1 === length
+    return (
+        start === rangeStart && end === size - 1 && end - start + 1 === length
+    )
 }
 
 /**
@@ -147,16 +196,19 @@ async function requestSegment(
             Range: `bytes=${stringifyByteRange(options.mediaRange)}`,
         }
     }
-    if (bypassCache) init.cache = 'no-store'
-
     const params: MutableRequestParams = {
         input: options.url,
         init,
     }
     deps.requestInterceptor(params)
+    // After the interceptor, which may set its own cache mode: 'no-cache'
+    // still answers from the cache.
+    if (bypassCache) params.init = { ...params.init, cache: 'no-store' }
 
     const serviceId = options.serviceId ?? getHostname(options.url)
     const requestStart = Date.now()
+    // On the Resource Timing timeline, which Date.now() can drift from.
+    const timingStart = performance.now()
     const response = await requestWithRetry(params.input, params.init, {
         serviceId,
         abort,
@@ -165,6 +217,7 @@ async function requestSegment(
 
     const arrayBuffer = await readResponseBody(response, 'arrayBuffer')
     const contentEnd = Date.now()
+    const timingEnd = performance.now()
 
     let responseStart: Timestamp | null = null
     if (typeof performance.getEntriesByName === 'function') {
@@ -198,11 +251,13 @@ async function requestSegment(
     return {
         arrayBuffer,
         response,
-        url: options.url,
-        // The interceptor may have replaced it.
+        // The interceptor may have replaced these.
+        url: params.input,
         init: params.init,
         requestStart,
         contentEnd,
+        timingStart,
+        timingEnd,
     }
 }
 
@@ -210,7 +265,7 @@ interface SegmentResponse {
     readonly arrayBuffer: ArrayBuffer
     readonly response: Response
     /**
-     * The requested URL.
+     * The requested URL, after the request interceptor.
      */
     readonly url: string
     /**
@@ -222,6 +277,11 @@ interface SegmentResponse {
      */
     readonly requestStart: Timestamp
     readonly contentEnd: Timestamp
+    /**
+     * The same, on the Resource Timing (performance.now()) timeline.
+     */
+    readonly timingStart: number
+    readonly timingEnd: number
 }
 
 /**
@@ -259,6 +319,8 @@ function getTruncationDiagnostics(
         init,
         requestStart,
         contentEnd,
+        timingStart,
+        timingEnd,
     }: SegmentResponse,
     attempt: number,
     expectedLength: number
@@ -272,11 +334,12 @@ function getTruncationDiagnostics(
         receivedBytes: arrayBuffer.byteLength,
         expectedBytes: expectedLength,
         request: {
+            url: withoutQuery(url),
             range: new Headers(init.headers).get('Range'),
             cache: init.cache ?? 'default',
         },
         response: {
-            url: response.url,
+            url: withoutQuery(response.url),
             status: response.status,
             statusText: response.statusText,
             type: response.type,
@@ -285,32 +348,34 @@ function getTruncationDiagnostics(
         },
         requestStart,
         contentEnd,
-        resourceTimings: getResourceTimings(
-            response.url || url,
-            requestStart,
-            contentEnd
-        ),
+        // An entry is named by the URL requested, even when redirected.
+        resourceTimings: getResourceTimings(url, timingStart, timingEnd),
     }
 }
 
 /**
+ * A URL without its query and fragment, which can carry a signature or token
+ * (e.g. CloudFront's Signature and Policy) that logs must not.
+ */
+function withoutQuery(url: string): string {
+    return url.replace(/[?#].*$/s, '')
+}
+
+/**
  * The Resource Timing entries of `url` that started and ended within the
- * request (epoch ms).
+ * request (performance.now() ms). None once the Resource Timing buffer is
+ * full, unless the application raises or clears it.
  */
 function getResourceTimings(
     url: string,
-    requestStart: Timestamp,
-    contentEnd: Timestamp
+    timingStart: number,
+    timingEnd: number
 ): Record<string, unknown>[] {
     if (typeof performance.getEntriesByName !== 'function') return []
-    const start = requestStart - performance.timeOrigin
-    const end = contentEnd - performance.timeOrigin
     return (performance.getEntriesByName(url) as PerformanceResourceTiming[])
         .filter(
-            // A millisecond's slack: Date.now() and the high-resolution
-            // timeline round differently.
             (entry) =>
-                entry.startTime >= start - 1 && entry.responseEnd <= end + 1
+                entry.startTime >= timingStart && entry.responseEnd <= timingEnd
         )
         .map((entry) => ({
             startTime: entry.startTime,

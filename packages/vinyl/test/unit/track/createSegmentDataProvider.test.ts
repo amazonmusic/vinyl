@@ -7,9 +7,11 @@ import {
     createSegmentDataProvider,
     type CreateSegmentDataProviderDeps,
     TRUNCATED_RESPONSE_ATTEMPTS,
+    TRUNCATED_RESPONSE_MESSAGE,
 } from '@amazon/vinyl'
 import {
     Abort,
+    AbortError,
     ErrorOrigin,
     networkMetricsController,
     ReportableError,
@@ -27,8 +29,6 @@ import createSpy = jasmine.createSpy
 import any = jasmine.any
 import objectContaining = jasmine.objectContaining
 import Spy = jasmine.Spy
-import stringContaining = jasmine.stringContaining
-import stringMatching = jasmine.stringMatching
 
 describe('createSegmentDataProvider', () => {
     let mockRequester: MockRequester
@@ -392,6 +392,14 @@ describe('createSegmentDataProvider', () => {
             })
         }
 
+        /**
+         * Like Chromium's HTTP cache: a short body under a Content-Range for
+         * the whole range.
+         */
+        function truncated(length: number): Response {
+            return partial(length, 'bytes 100-299/1000')
+        }
+
         function rangeProvider(
             options: { rangeMayExceedResource?: boolean } = {}
         ) {
@@ -419,7 +427,7 @@ describe('createSegmentDataProvider', () => {
 
         it('requests it again, bypassing the HTTP cache', async () => {
             mockRequester.request.and.returnValues(
-                Promise.resolve(partial(13)),
+                Promise.resolve(truncated(13)),
                 Promise.resolve(partial(200))
             )
             const result = await rangeProvider()()
@@ -433,21 +441,108 @@ describe('createSegmentDataProvider', () => {
             )
             expect(logger.value.warn).toHaveBeenCalledOnceWith(
                 any(Object),
-                stringMatching(/13 of 200 bytes.*requesting it again$/),
-                objectContaining({ attempt: 1 })
+                `${TRUNCATED_RESPONSE_MESSAGE}; requesting it again`,
+                objectContaining({
+                    attempt: 1,
+                    receivedBytes: 13,
+                    expectedBytes: 200,
+                })
             )
+        })
+
+        it('bypasses the HTTP cache even when the interceptor sets a cache mode', async () => {
+            ;(deps.requestInterceptor as Spy).and.callFake(
+                (params: { init: RequestInit }) => {
+                    params.init = { ...params.init, cache: 'no-cache' }
+                }
+            )
+            mockRequester.request.and.returnValues(
+                Promise.resolve(truncated(13)),
+                Promise.resolve(partial(200))
+            )
+            await rangeProvider()()
+            const inits = mockRequester.request.calls
+                .allArgs()
+                .map(([, init]) => init)
+            expect(inits[0]?.cache).toBe('no-cache')
+            expect(inits[1]?.cache).toBe('no-store')
+        })
+
+        it('requests it again when a short body declares the whole range', async () => {
+            // A Content-Range for the range, at the end of the resource, can't
+            // vouch for a shorter body.
+            mockRequester.request.and.returnValues(
+                Promise.resolve(partial(50, 'bytes 100-299/300')),
+                Promise.resolve(partial(200))
+            )
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(200)
+        })
+
+        it('requests it again when its Content-Range starts elsewhere', async () => {
+            mockRequester.request.and.returnValues(
+                Promise.resolve(partial(50, 'bytes 0-49/50')),
+                Promise.resolve(partial(200))
+            )
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(200)
+        })
+
+        it('requests it again when its Content-Range is malformed', async () => {
+            mockRequester.request.and.returnValues(
+                Promise.resolve(partial(50, 'bytes */1000')),
+                Promise.resolve(partial(200))
+            )
+            const result = await rangeProvider()()
+            expect(result.byteLength).toBe(200)
+        })
+
+        describe('when Content-Range is unreadable', () => {
+            it('requests it again, then returns it from the server', async () => {
+                // e.g. a range clipped at the end of a cross-origin resource
+                // whose CDN doesn't expose Content-Range.
+                mockRequester.request.and.callFake(() =>
+                    Promise.resolve(partial(50))
+                )
+                const result = await rangeProvider()()
+                expect(result.byteLength).toBe(50)
+                expect(mockRequester.request).toHaveBeenCalledTimes(2)
+                expect(requestInits()[1].cache).toBe('no-store')
+            })
+        })
+
+        describe('when aborted while it was read', () => {
+            let abort: Abort
+
+            beforeEach(() => {
+                abort = new Abort()
+                mockRequester.request.and.callFake(() => {
+                    const response = truncated(13)
+                    spyOn(response, 'arrayBuffer').and.callFake(() => {
+                        abort.abort()
+                        return Promise.resolve(new ArrayBuffer(13))
+                    })
+                    return Promise.resolve(response)
+                })
+            })
+
+            it('fails silently without logging or requesting it again', async () => {
+                await expectAsync(rangeProvider()(abort)).toBeRejectedWithError(
+                    AbortError
+                )
+                expect(mockRequester.request).toHaveBeenCalledTimes(1)
+                expect(logger.value.warn).not.toHaveBeenCalled()
+            })
         })
 
         it('fails after the last attempt', async () => {
             mockRequester.request.and.callFake(() =>
-                Promise.resolve(partial(13))
+                Promise.resolve(truncated(13))
             )
             await expectAsync(rangeProvider()()).toBeRejectedWith(
                 objectContaining({
                     origin: ErrorOrigin.SERVICE_EXTERNAL,
-                    message: stringContaining(
-                        'segment response truncated: 13 of 200 bytes'
-                    ),
+                    message: TRUNCATED_RESPONSE_MESSAGE,
                 })
             )
             expect(mockRequester.request).toHaveBeenCalledTimes(
@@ -458,7 +553,7 @@ describe('createSegmentDataProvider', () => {
             )
             const [, finalMessage, finalDiagnostics] =
                 logger.value.warn.calls.mostRecent().args
-            expect(finalMessage).not.toContain('requesting it again')
+            expect(finalMessage).toBe(TRUNCATED_RESPONSE_MESSAGE)
             expect(finalDiagnostics).toEqual(
                 objectContaining({ attempt: TRUNCATED_RESPONSE_ATTEMPTS })
             )
@@ -468,7 +563,9 @@ describe('createSegmentDataProvider', () => {
         })
 
         it('logs where the truncated response came from', async () => {
-            const now = Date.now() - performance.timeOrigin
+            // The Resource Timing clock, frozen.
+            const now = 1000
+            spyOn(performance, 'now').and.returnValue(now)
             const entry = (startTime: number) => ({
                 startTime,
                 responseStart: startTime,
@@ -500,13 +597,22 @@ describe('createSegmentDataProvider', () => {
                 ),
                 Promise.resolve(partial(200))
             )
+            ;(deps.requestInterceptor as Spy).and.callFake(
+                (params: { input: string }) => {
+                    params.input += '?Signature=secret&Key-Pair-Id=k'
+                }
+            )
             await rangeProvider()()
             const [, , diagnostics] = logger.value.warn.calls.mostRecent().args
             expect(diagnostics).toEqual({
                 attempt: 1,
                 receivedBytes: 13,
                 expectedBytes: 200,
-                request: { range: 'bytes=100-299', cache: 'default' },
+                request: {
+                    url: 'https://example.com/seg0.mp4',
+                    range: 'bytes=100-299',
+                    cache: 'default',
+                },
                 response: {
                     url: '',
                     status: 206,
@@ -525,9 +631,11 @@ describe('createSegmentDataProvider', () => {
                 contentEnd: any(Number),
                 resourceTimings: [entry(now)],
             })
+            // Named by the URL requested, after the interceptor.
             expect(performance.getEntriesByName).toHaveBeenCalledWith(
-                'https://example.com/seg0.mp4'
+                'https://example.com/seg0.mp4?Signature=secret&Key-Pair-Id=k'
             )
+            expect(JSON.stringify(diagnostics)).not.toContain('secret')
         })
 
         it('logs no resource timings without the Resource Timing API', async () => {
@@ -535,7 +643,7 @@ describe('createSegmentDataProvider', () => {
             ;(performance as any).getEntriesByName = undefined
             try {
                 mockRequester.request.and.returnValues(
-                    Promise.resolve(partial(13)),
+                    Promise.resolve(truncated(13)),
                     Promise.resolve(partial(200))
                 )
                 await rangeProvider()()
@@ -585,10 +693,10 @@ describe('createSegmentDataProvider', () => {
 
         it('returns a full response from a server that ignores the range', async () => {
             mockRequester.request.and.resolveTo(
-                new Response(new ArrayBuffer(13))
+                new Response(new ArrayBuffer(1000))
             )
             const result = await rangeProvider()()
-            expect(result.byteLength).toBe(13)
+            expect(result.byteLength).toBe(1000)
             expect(mockRequester.request).toHaveBeenCalledTimes(1)
         })
     })
