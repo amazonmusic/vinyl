@@ -186,6 +186,32 @@ describe('SourceBufferControllerImpl', () => {
                     await controller.appendInit(data, mimeType1)
                 })
 
+                it('resets the parser before appending, keeping the append window', async () => {
+                    // A previous segment may have been appended only partly.
+                    mediaSourceController.readyState = 'open'
+                    const sb = sourceBuffer!
+                    sb.appendWindowStart = 2
+                    sb.appendWindowEnd = 30
+                    const order: string[] = []
+                    sb.abort.and.callFake(() => {
+                        order.push('abort')
+                        // abort() resets the append window.
+                        sb.appendWindowStart = 0
+                        sb.appendWindowEnd = Infinity
+                    })
+                    sb.appendBuffer.and.callFake(() => order.push('append'))
+                    await controller.appendInit(data, mimeType1)
+                    expect(order).toEqual(['abort', 'append'])
+                    expect(sb.appendWindowStart).toBe(2)
+                    expect(sb.appendWindowEnd).toBe(30)
+                })
+
+                it("doesn't reset the parser unless the MediaSource is open", async () => {
+                    mediaSourceController.readyState = 'ended'
+                    await controller.appendInit(data, mimeType1)
+                    expect(sourceBuffer!.abort).not.toHaveBeenCalled()
+                })
+
                 describe('when changeType is supported', () => {
                     it('calls changeType with the new mime type', async () => {
                         const previousSourceBuffer = sourceBuffer
@@ -244,36 +270,41 @@ describe('SourceBufferControllerImpl', () => {
     })
 
     describe('setTimestampOffset', () => {
-        describe('when initialized with MPEG-TS', () => {
-            beforeEach(async () => {
-                await controller.appendInit(data, 'video/mp2t; codecs="avc1"')
-            })
-
-            it('resets the parser first, keeping the append window', async () => {
-                mediaSourceController.readyState = 'open'
-                const sb = sourceBuffer!
-                sb.appendWindowStart = 2
-                sb.appendWindowEnd = 30
-                // abort() resets the append window.
-                sb.abort.and.callFake(() => {
-                    sb.appendWindowStart = 0
-                    sb.appendWindowEnd = Infinity
+        for (const [name, initMimeType] of [
+            ['fMP4', mimeType1],
+            ['MPEG-TS', 'video/mp2t; codecs="avc1"'],
+        ] as const) {
+            describe(`when initialized with ${name}`, () => {
+                beforeEach(async () => {
+                    await controller.appendInit(data, initMimeType)
                 })
-                await controller.setTimestampOffset(5)
-                expect(sb.abort).toHaveBeenCalledOnceWith()
-                expect(sb.timestampOffset).toBe(5)
-                expect(sb.appendWindowStart).toBe(2)
-                expect(sb.appendWindowEnd).toBe(30)
-            })
 
-            it("doesn't reset the parser once the MediaSource has ended", async () => {
-                // abort() throws then; endOfStream() reset the parser.
-                mediaSourceController.readyState = 'ended'
-                await controller.setTimestampOffset(5)
-                expect(sourceBuffer!.abort).not.toHaveBeenCalled()
-                expect(sourceBuffer!.timestampOffset).toBe(5)
+                it('resets the parser first, keeping the append window', async () => {
+                    mediaSourceController.readyState = 'open'
+                    const sb = sourceBuffer!
+                    sb.appendWindowStart = 2
+                    sb.appendWindowEnd = 30
+                    // abort() resets the append window.
+                    sb.abort.and.callFake(() => {
+                        sb.appendWindowStart = 0
+                        sb.appendWindowEnd = Infinity
+                    })
+                    await controller.setTimestampOffset(5)
+                    expect(sb.abort).toHaveBeenCalledOnceWith()
+                    expect(sb.timestampOffset).toBe(5)
+                    expect(sb.appendWindowStart).toBe(2)
+                    expect(sb.appendWindowEnd).toBe(30)
+                })
+
+                it("doesn't reset the parser once the MediaSource has ended", async () => {
+                    // abort() throws then; endOfStream() reset the parser.
+                    mediaSourceController.readyState = 'ended'
+                    await controller.setTimestampOffset(5)
+                    expect(sourceBuffer!.abort).not.toHaveBeenCalled()
+                    expect(sourceBuffer!.timestampOffset).toBe(5)
+                })
             })
-        })
+        }
 
         describe('when initialized', () => {
             beforeEach(async () => {
@@ -283,8 +314,6 @@ describe('SourceBufferControllerImpl', () => {
             it('sets timestampOffset', async () => {
                 await controller.setTimestampOffset(5)
                 expect(sourceBuffer!.timestampOffset).toEqual(5)
-                // Only MPEG-TS needs its parser reset.
-                expect(sourceBuffer!.abort).not.toHaveBeenCalled()
 
                 await controller.setTimestampOffset(6)
                 expect(sourceBuffer!.timestampOffset).toEqual(6)
