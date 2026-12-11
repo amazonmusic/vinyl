@@ -45,6 +45,8 @@ interface ElementHeader {
 /**
  * Reads an EBML variable-length integer at `pos`.
  *
+ * @param view The EBML data.
+ * @param pos The byte offset of the integer's first byte.
  * @param keepMarker When true (element ids), the leading length-descriptor
  * marker bit is retained; when false (sizes/uints), it is stripped to yield the
  * numeric value, and an all-ones value ("unknown size") yields `null`.
